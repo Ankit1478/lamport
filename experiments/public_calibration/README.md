@@ -127,6 +127,45 @@ and workload length, TP and concurrency also vary. A causal test would repeat
 the same configuration on the same image with only the kernel choice changed.
 This experiment leaves the default replay unchanged.
 
+## Pending A100 bursts
+
+The GPUStack client completed 1,000 ShareGPT requests per run and reported a
+peak of 1,000 outstanding requests. Some could have been waiting for admission.
+None of the three launch commands sets `--max-running-requests` and neither
+page reports how many sequences were decoding together. The peak cannot tell
+us the batch size or whether arrivals overlapped decode.
+
+| A100 run | Mean TPOT (ms) | Median TTFT (ms) | Output tokens/s |
+| --- | ---: | ---: | ---: |
+| Qwen3-235B-A22B, TP8 | 235.10 | 15,483.85 | 2,202.21 |
+| GLM-4.5-Air, TP4 | 328.21 | 14,625.90 | 2,971.88 |
+| GLM-4.5-Air, TP4 + EP4 | 309.31 | 8,321.65 | 3,013.15 |
+
+These are raw observations in [`pending_runs`](../../calibrations/public/corpus/sglang.yaml).
+`load_corpus` reads only `points`, so none of the nine values enters a fit or
+score. The A100 SGLang evaluation still uses the six Llama TPOT points.
+Before promoting a run, obtain the effective scheduler limit and evidence of
+the running batch during decode, then check whether the workload matches
+the arrival model. A server limit alone bounds the batch but cannot establish it.
+
+* [Qwen3-235B-A22B-Instruct-2507](https://github.com/gpustack/gpustack/blob/38cba5a24d8c946ec3ccc2ff5622add6d6821fa5/docs/performance-lab/qwen3-235b-a22b/a100.md#L38-L72)
+  runs SGLang 0.5.5.post1 on eight A100 SXM 80 GB GPUs.
+  The [TP8 run](https://github.com/gpustack/gpustack/blob/38cba5a24d8c946ec3ccc2ff5622add6d6821fa5/docs/performance-lab/qwen3-235b-a22b/a100.md#L115-L145)
+  reports 217,393 input and 196,763 generated tokens, giving rounded means of 217 and 197.
+* [GLM-4.5-Air](https://github.com/gpustack/gpustack/blob/38cba5a24d8c946ec3ccc2ff5622add6d6821fa5/docs/performance-lab/glm-4.5-air/a100.md#L38-L75)
+  runs SGLang 0.5.4.post2 on four A100 SXM 80 GB GPUs. Compare the
+  [default TP4 run](https://github.com/gpustack/gpustack/blob/38cba5a24d8c946ec3ccc2ff5622add6d6821fa5/docs/performance-lab/glm-4.5-air/a100.md#L115-L146) with
+  [TP4 plus EP4](https://github.com/gpustack/gpustack/blob/38cba5a24d8c946ec3ccc2ff5622add6d6821fa5/docs/performance-lab/glm-4.5-air/a100.md#L176-L206). Both have 214,465 input tokens,
+  with 199,873 and 199,904 generated (214 and 200 per request after rounding).
+  The [default EP size](https://github.com/sgl-project/sglang/blob/41c10e67fcae6ac50dfe283655bdf545d224cba9/python/sglang/srt/server_args.py#L382-L385) is one.
+* BF16 is inferred from the [Qwen](https://huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507/blob/ac9c66cc9b46af7306746a9250f23d47083d689e/config.json#L33)
+  and [GLM](https://huggingface.co/zai-org/GLM-4.5-Air/blob/a24ceef6ce4f3536971efe9b778bdaa1bab18daa/config.json#L38)
+  checkpoints and SGLang defaults for [Qwen weights](https://github.com/sgl-project/sglang/blob/303cc957e62384044dfa8e52d7d8af8abe12f0ac/python/sglang/srt/configs/model_config.py#L834-L866),
+  [Qwen KV](https://github.com/sgl-project/sglang/blob/303cc957e62384044dfa8e52d7d8af8abe12f0ac/python/sglang/srt/model_executor/model_runner.py#L1520-L1532),
+  [GLM weights](https://github.com/sgl-project/sglang/blob/41c10e67fcae6ac50dfe283655bdf545d224cba9/python/sglang/srt/configs/model_config.py#L825-L858)
+  and [GLM KV](https://github.com/sgl-project/sglang/blob/41c10e67fcae6ac50dfe283655bdf545d224cba9/python/sglang/srt/model_executor/model_runner.py#L1487-L1499).
+  The date records the [hardware clarification](https://github.com/gpustack/gpustack/commit/1f37f1b8bd79c6b424a0cb55c7abd08a5c2132dc).
+
 ## MI355X SGLang
 
 Reproduce the 8× MI355X decode fit without writing any other calibration.

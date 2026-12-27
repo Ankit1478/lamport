@@ -418,6 +418,40 @@ def test_qwen3_2xh100_guide_commands(capsys: pytest.CaptureFixture[str], tmp_pat
     serve.validate(tied_ep)
 
 
+def test_gpustack_a100_pending_runs(tmp_path: Path) -> None:
+    """Peak client concurrency cannot establish a running batch for calibration."""
+    path = ROOT / "calibrations" / "public" / "corpus" / "sglang.yaml"
+    corpus = yaml.safe_load(path.read_text(encoding="utf-8"))
+    pending = [r for r in corpus["pending_runs"] if r["id"].startswith("gpustack-a100-")]
+    assert len(pending) == 3
+    observed = {}
+    for run in pending:
+        assert run["excluded_reason"] == "unknown_running_batch"
+        assert run["max_running_requests"] is None and run["running_batch"] is None
+        assert run["peak_outstanding"] == run["successful_requests"] == 1000
+        assert "concurrency" not in run and "single_batch" not in run
+        assert run["source"]["url"].startswith("https://github.com/gpustack/gpustack/blob/")
+        observed[run["model"], run["tp"], run["ep"]] = (
+            run["mean_tpot_ms"],
+            run["median_ttft_ms"],
+            run["output_tokens_per_s"],
+        )
+    assert observed == {
+        ("qwen3-235b-a22b", 8, 1): (235.10, 15_483.85, 2202.21),
+        ("glm-4.5-air", 4, 1): (328.21, 14_625.90, 2971.88),
+        ("glm-4.5-air", 4, 4): (309.31, 8321.65, 3013.15),
+    }
+
+    # The CLI, evaluation and holdout paths share this loader. Removing pending
+    # runs must leave every returned Point unchanged, including its source.
+    points = public.load_corpus(path)
+    assert not any(p.id.startswith("gpustack-a100-") for p in points)
+    del corpus["pending_runs"]
+    clean = tmp_path / "without_pending.yaml"
+    clean.write_text(json.dumps(corpus), encoding="utf-8")
+    assert points == public.load_corpus(clean)
+
+
 def test_sglang_corpus_and_calibrations() -> None:
     pts = public.load_corpus(ROOT / "calibrations" / "public" / "corpus" / "sglang.yaml")
     assert len(pts) >= 100
