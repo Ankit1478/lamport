@@ -740,30 +740,40 @@ impl CostModel<'_> {
             .map(Some)
     }
 
-    // Match the caller's cheap capacity check before paying for a relaxation.
-    // When invoked speculatively this result is only a scheduling hint.
-    fn competitive_lp(
+    fn capacity_bound(
+        &self,
+        ctx: &PlacementContext<'_, '_>,
+        plan: &Plan,
+        padded: &State,
+        sizes: &[u32],
+    ) -> Result<Option<f64>, CostError> {
+        let Some(total) = ctx.capacity_lower_bound(sizes) else {
+            return Ok(None);
+        };
+        self.pipeline_bound_down(plan, padded, &[div_down(total, f64::from(plan.pp))], total)
+            .map(Some)
+    }
+
+    // The caller and lookahead worker use the same cutoffs. A tighter
+    // incumbent can reject the result of either check at replay.
+    fn solve_bounds(
         &self,
         ctx: &PlacementContext<'_, '_>,
         plan: &Plan,
         padded: &State,
         sizes: &[u32],
         limit: f64,
-    ) -> Result<Option<f64>, CostError> {
-        let bound = |total| {
-            self.pipeline_bound_down(plan, padded, &[div_down(total, f64::from(plan.pp))], total)
-        };
-        let Some(cap) = ctx.capacity_lower_bound(sizes) else {
-            return Ok(None);
-        };
-        if bound(cap)? >= limit {
+        capacity: f64,
+    ) -> Result<Option<SplitBounds>, CostError> {
+        if capacity >= limit {
             return Ok(None);
         }
         let Some(total) = ctx.relaxation_for_stages(sizes)? else {
             return Ok(None);
         };
-        let lp = bound(total)?;
-        if lp >= limit { Ok(None) } else { Ok(Some(lp)) }
+        let lp =
+            self.pipeline_bound_down(plan, padded, &[div_down(total, f64::from(plan.pp))], total)?;
+        Ok(SplitBounds { capacity, lp }.at_limit(limit))
     }
 
     /// The lower bound on a candidate split's TPOT that the search sorts and prunes by.
@@ -1091,33 +1101,64 @@ impl CostModel<'_> {
                             Err(e) => return Err(e),
                         };
                     let exact = space.stages == Stages::Exact && plan.pp > 1;
-                    // Without an incumbent, use the already computed split bound as a hint.
                     let mut estimate = bound;
                     if let Some(lim) = inc
                         && !exact
                     {
-                        let Some(lp) =
-                            self.competitive_lp(&ctx, &plan, &padded, &even_sizes, lim)?
-                        else {
+                        let bounds = if let Some((bounds, _)) = &ready {
+                            bounds.at_limit(lim)
+                        } else {
+                            match self.capacity_bound(&ctx, &plan, &padded, &even_sizes)? {
+                                Some(cap) => {
+                                    self.solve_bounds(&ctx, &plan, &padded, &even_sizes, lim, cap)?
+                                }
+                                None => None,
+                            }
+                        };
+                        let Some(bounds) = bounds else {
                             pruned += 1;
                             continue;
                         };
-                        estimate = lp;
+                        estimate = bounds.lp;
+                    }
+                    // Until we have an incumbent the cheap split bound may
+                    // miss most of the cost of spilling into slower tiers.
+                    // Use the same capacity estimate as the scan for its
+                    // budget only. Never prune the current split here.
+                    if workers > 0
+                        && !splits.as_slice().is_empty()
+                        && inc.is_none()
+                        && let Ok(Some(cap)) =
+                            self.capacity_bound(&ctx, &plan, &padded, &even_sizes)
+                    {
+                        estimate = estimate.max(cap);
                     }
                     let predicted = (estimate * (1.0 + tie_band)).min(inc.unwrap_or(f64::INFINITY));
-                    if workers > 0 && !splits.as_slice().is_empty() {
-                        window.fill(scope, &WINDOW, splits.as_slice(), predicted, tie_band);
-                    }
-                    let mut stage_cache;
-                    let result = if let Some(job) = ready {
-                        stage_cache = if stage_workers {
-                            job.stages
-                        } else {
-                            StageMilpCache::new()
-                        };
-                        Ok(Some(job.placed))
+                    let from_worker = ready.is_some();
+                    let mut stage_cache = StageMilpCache::new();
+                    let result = if let Some((_, p)) = ready {
+                        Ok(Some(p))
                     } else {
-                        stage_cache = StageMilpCache::new();
+                        // Do not chain speculative jobs while the caller only replays
+                        // results. Leave the next placement for the caller to solve
+                        // alongside new work, even on a two-CPU host.
+                        if workers > 0 && !splits.as_slice().is_empty() {
+                            // When the first placement spills, save one helper for
+                            // its own stages instead of filling the whole queue.
+                            let reserve = stage_workers
+                                && workers > 1
+                                && plan.pp > 1
+                                && inc.is_none()
+                                && estimate > bound;
+                            window.fill(
+                                scope,
+                                &WINDOW,
+                                splits.as_slice(),
+                                predicted,
+                                tie_band,
+                                reserve,
+                            );
+                        }
                         // Borrow only unoccupied slots. Keep the permit until the
                         // final stage helper has joined. Other callers stay serial.
                         let spare = if stage_workers
@@ -1171,7 +1212,7 @@ impl CostModel<'_> {
                     let Some(mut r) = r else {
                         continue;
                     };
-                    if space.stages == Stages::Rebalanced && plan.pp > 1 {
+                    if !from_worker && space.stages == Stages::Rebalanced && plan.pp > 1 {
                         // The first split bound can leave the queue empty.
                         // If the even placement was slower, its stage helpers
                         // have now joined. Try the next splits while the caller
@@ -1183,7 +1224,14 @@ impl CostModel<'_> {
                             let even =
                                 (r.step.tpot * (1.0 + tie_band)).min(inc.unwrap_or(f64::INFINITY));
                             if even > predicted {
-                                window.fill(scope, &WINDOW, splits.as_slice(), even, tie_band);
+                                window.fill(
+                                    scope,
+                                    &WINDOW,
+                                    splits.as_slice(),
+                                    even,
+                                    tie_band,
+                                    false,
+                                );
                             }
                         }
                         r = Self::rebalance_with_ctx_cached(
@@ -1236,16 +1284,28 @@ impl CostModel<'_> {
     }
 }
 
-// A job is consumed by its own split only. Preserve the stage solutions
-// that a serial placement would have handed to rebalance for that split.
-struct Prepared {
-    placed: Placed,
-    stages: StageMilpCache,
+/// The two checks for one split. A scheduling limit can be looser than the
+/// incumbent at replay. Neither estimate is a substitute for the other.
+#[derive(Clone, Copy)]
+struct SplitBounds {
+    capacity: f64,
+    lp: f64,
 }
 
-/// Initial placements only. The LP decides whether to schedule work ahead
-/// of the caller, never whether to discard a candidate. In particular, an
-/// even-stage LP need not bound the rebalanced plan.
+impl SplitBounds {
+    fn at_limit(self, limit: f64) -> Option<Self> {
+        if self.capacity >= limit || self.lp >= limit {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+type PlacementJob<'s> = std::thread::ScopedJoinHandle<'s, Option<(SplitBounds, Placed)>>;
+
+/// Carry fully evaluated rebalanced placements with their split bounds.
+/// Only the caller can prune, in scored order against its current limit.
 struct Lookahead<'s, 'a> {
     reuse: Option<&'s UniformEmaxCache>,
     cm: &'s CostModel<'a>,
@@ -1256,11 +1316,11 @@ struct Lookahead<'s, 'a> {
     // estimate at the tail of the queue. Never use it for pruning.
     pending_limit: Option<f64>,
     permit: Option<std::sync::MutexGuard<'s, ()>>,
-    ready: std::collections::VecDeque<(usize, std::thread::ScopedJoinHandle<'s, Option<Prepared>>)>,
+    ready: std::collections::VecDeque<(usize, PlacementJob<'s>)>,
 }
 
 impl<'s> Lookahead<'s, '_> {
-    fn advance(&mut self, remaining: usize) -> Option<Prepared> {
+    fn advance(&mut self, remaining: usize) -> Option<(SplitBounds, Placed)> {
         let &(key, _) = self.ready.front()?;
         if key != remaining {
             return None;
@@ -1280,6 +1340,7 @@ impl<'s> Lookahead<'s, '_> {
         rest: &[(f64, usize, Plan)],
         mut limit: f64,
         tie_band: f64,
+        reserve: bool,
     ) {
         const MAX_SCAN: usize = 16;
         // A caller with no outstanding work may try again on the next
@@ -1292,17 +1353,22 @@ impl<'s> Lookahead<'s, '_> {
         let running = self.ready.iter().filter(|(_, j)| !j.is_finished()).count();
         // Retain at most one extra completed placement. Even if every
         // candidate fits, this queue and the speculative budget stay bounded.
-        let mut slots = (self.workers - running).min(self.workers + 1 - self.ready.len());
+        let slots = (self.workers - running)
+            .saturating_sub(usize::from(reserve))
+            .min(self.workers + 1 - self.ready.len());
         let skip = self.ready.back().map_or(0, |(key, _)| rest.len() - key);
         if let Some(hint) = self.pending_limit
             && !self.ready.is_empty()
         {
             limit = limit.min(hint);
         }
-        // Limit even an unsuccessful scan to a small prefix. Inactive
-        // plans can be cheap to skip but each LP is still a solver call.
+        // Capacity is cheap. Leave the relaxation and all placement
+        // solves to the worker so they can overlap the caller's work.
+        let prefer_single = self.workers == 1 && mode == Mode::Hal && cm.mv.num_paths() <= 5;
+        let mut first = None;
+        let mut batch = Vec::new();
         for (i, (lb, _, next)) in rest.iter().enumerate().take(MAX_SCAN).skip(skip) {
-            if slots == 0 || *lb >= limit {
+            if batch.len() == slots || *lb >= limit {
                 break;
             }
             let gst = group_state(state, next);
@@ -1317,29 +1383,55 @@ impl<'s> Lookahead<'s, '_> {
             else {
                 continue;
             };
-            let Ok(Some(lp)) = cm.competitive_lp(&ctx, next, &padded, &sizes, limit) else {
+            let Ok(Some(capacity)) = cm.capacity_bound(&ctx, next, &padded, &sizes) else {
                 continue;
             };
-            // A better candidate in this batch may lower the incumbent.
-            // Use its estimate to avoid starting unlikely follow-on work.
-            // This only budgets speculation. The caller still visits every
-            // split in order and prunes exclusively against actual results.
-            limit = limit.min(lp * (1.0 + tie_band));
+            if capacity >= limit {
+                continue;
+            }
+            let key = rest.len() - i - 1;
+            let candidate = (key, next, ctx, sizes, padded, gst, limit, capacity);
+            limit = limit.min(capacity * (1.0 + tie_band));
+            if prefer_single && next.pp > 1 {
+                // One large stage cannot use spare helpers later.
+                // Prefer it to an earlier, divisible job. Keep the first
+                // option if the bounded scan finds no such stage.
+                if first.is_none() {
+                    first = Some(candidate);
+                }
+                continue;
+            }
+            batch.push(candidate);
+        }
+        if batch.is_empty() {
+            batch.extend(first);
+        }
+        for (key, next, ctx, sizes, padded, gst, budget, capacity) in batch {
             let plan = next.clone();
             let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut stages = StageMilpCache::new();
-                let placed = ctx
-                    .place_for_stages_cached(&plan, &gst, &mut stages)
+                let bounds = cm
+                    .solve_bounds(&ctx, &plan, &padded, &sizes, budget, capacity)
                     .ok()??;
-                Some(Prepared { placed, stages })
+                let mut cache = StageMilpCache::new();
+                let mut placed = ctx
+                    .place_for_stages_cached(&plan, &gst, &mut cache)
+                    .ok()??;
+                if placed.step.feasible && plan.pp > 1 {
+                    if mode != Mode::Hal || cm.mv.num_paths() > 5 {
+                        cache.clear();
+                    }
+                    placed =
+                        CostModel::rebalance_with_ctx_cached(&plan, placed, &gst, &ctx, &mut cache)
+                            .ok()?;
+                }
+                Some((bounds, placed))
             }) else {
                 break;
             };
-            self.ready.push_back((rest.len() - i - 1, job));
+            self.ready.push_back((key, job));
             if let Some(hint) = &mut self.pending_limit {
                 *hint = limit;
             }
-            slots -= 1;
         }
         if self.ready.is_empty() {
             self.permit = None;
@@ -1797,17 +1889,22 @@ mod tests {
         };
         let mode = Mode::Hal;
         // Use the same conservative split bound for both entries. The
-        // stronger LP screen must reject the first and schedule the second.
+        // capacity screen should skip the first and schedule the second.
         let lp = |p| cm.lp_bound(p, &state, mode).expect("LP").expect("fits");
         let (a, b) = (lp(&first), lp(&next));
         assert_ne!(a.to_bits(), b.to_bits());
         let (bad, good) = if a > b { (first, next) } else { (next, first) };
         let limit = a.midpoint(b);
         let rest = [(0.0, 1, bad), (0.0, 2, good)];
-        let expected = cm
-            .place(&rest[1].2, &group_state(&state, &rest[1].2), mode)
+        let p = &rest[1].2;
+        let gst = group_state(&state, p);
+        let padded = cm.padded(&gst).expect("padded");
+        let ctx = PlacementContext::new(&cm, p, &padded, mode).expect("ctx");
+        let even = cm
+            .place(p, &gst, mode)
             .expect("serial neighbour")
             .expect("feasible");
+        let expected = CostModel::rebalance_with_ctx(p, even, &gst, &ctx).expect("rebalance");
         std::thread::scope(|scope| {
             let mut window = Lookahead {
                 reuse: None,
@@ -1820,25 +1917,94 @@ mod tests {
                 ready: std::collections::VecDeque::new(),
             };
             let held = gate.lock().expect("private permit");
-            window.fill(scope, &gate, &rest, limit, DEFAULT_TIE_BAND);
+            window.fill(scope, &gate, &rest, limit, DEFAULT_TIE_BAND, false);
             assert!(window.ready.is_empty());
             drop(held);
 
-            window.fill(scope, &gate, &rest[..1], limit, DEFAULT_TIE_BAND);
+            window.fill(scope, &gate, &rest[..1], limit, DEFAULT_TIE_BAND, false);
             assert!(window.ready.is_empty());
             assert!(gate.try_lock().is_ok());
-            window.fill(scope, &gate, &rest, limit, DEFAULT_TIE_BAND);
+            window.fill(scope, &gate, &rest, limit, DEFAULT_TIE_BAND, false);
             assert_eq!(window.ready.len(), 1);
             assert!(gate.try_lock().is_err());
             assert!(window.advance(1).is_none());
-            let job = window.advance(0).expect("worker placed the second split");
-            assert!(!job.stages.is_empty());
-            let actual = job.placed;
+            let (bounds, actual) = window.advance(0).expect("worker placed the second split");
+            assert_eq!(bounds.lp.to_bits(), a.min(b).to_bits());
+            assert!(bounds.at_limit(limit).is_some());
+            assert!(bounds.at_limit(bounds.lp).is_none());
+            assert!(bounds.at_limit(bounds.capacity).is_none());
             assert!(window.ready.is_empty());
             assert!(gate.try_lock().is_ok());
             assert_eq!(actual.plan, expected.plan);
             assert_eq!(actual.step, expected.step);
             assert_eq!(actual.objective_s.to_bits(), expected.objective_s.to_bits());
+
+            // With no competing limit, the skipped neighbour must come back
+            // rebalanced. Its initial [2, 2] placement spills the output head.
+            window.fill(
+                scope,
+                &gate,
+                &rest[..1],
+                f64::INFINITY,
+                DEFAULT_TIE_BAND,
+                false,
+            );
+            let (_, shifted) = window
+                .advance(0)
+                .expect("worker rebalanced the first split");
+            assert_eq!(shifted.plan.stage_layers.as_deref(), Some(&[3, 1][..]));
+            assert!(gate.try_lock().is_ok());
+        });
+    }
+
+    #[test]
+    fn one_helper_can_take_a_later_unsplittable_stage() {
+        let gate = std::sync::Mutex::new(());
+        let m = two_tier_machine(4, 80e9, 1e12, 1e10, 1e3);
+        let inv = homogeneous_inventory(4, 5_000_000_000, 7_500_000, 1_000, true);
+        let cm = CostModel::new(&inv, &m, Calib::default());
+        let state = State {
+            contexts: vec![1.0; 4],
+            ..State::default()
+        };
+        let mode = Mode::Hal;
+        let multi = Plan {
+            dp: 2,
+            pp: 2,
+            weight_format: NumFormat::Bf16,
+            kv_format: NumFormat::Bf16,
+            ..Plan::default()
+        };
+        let single = Plan {
+            dp: 4,
+            pp: 1,
+            ..multi.clone()
+        };
+        let rest = [(0.0, 1, multi), (0.0, 2, single)];
+        let p = &rest[1].2;
+        let expected = cm.place(p, &state, mode).expect("placement").expect("fits");
+        std::thread::scope(|scope| {
+            let mut window = Lookahead {
+                reuse: None,
+                cm: &cm,
+                state: &state,
+                mode,
+                workers: 1,
+                pending_limit: None,
+                permit: None,
+                ready: std::collections::VecDeque::new(),
+            };
+            window.fill(scope, &gate, &rest, f64::INFINITY, 8.0, false);
+            assert!(window.advance(1).is_none());
+            assert!(gate.try_lock().is_err());
+            let (bounds, actual) = window.advance(0).expect("single-stage worker");
+            assert_eq!(
+                bounds.lp.to_bits(),
+                cm.lp_bound(p, &state, mode).unwrap().unwrap().to_bits()
+            );
+            assert_eq!(expected.plan, actual.plan);
+            assert_eq!(expected.step, actual.step);
+            assert!(gate.try_lock().is_ok());
         });
     }
 
