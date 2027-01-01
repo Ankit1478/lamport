@@ -171,5 +171,11 @@ control run on the same machine. They are reported and not scored.
    *Corrected later the same day:* the first version of this note listed only some of the results
    I had seen, and said "about 20 points".
 
+4. **1 January 2027, after the study finished.** I added `why.py`, `pp_two_batches.py`, `figure.py`
+   and `collect.py`. The first two look for reasons in data I had already seen, so they are
+   explanations and not tests, and the README labels them that way. The predictions and
+   the points are as published before the first run. `analysis.py` changed once, as change 1 says:
+   it counts complete answers without visible text separately from failures.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.

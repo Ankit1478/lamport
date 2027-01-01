@@ -1,0 +1,162 @@
+# Which way should two GPUs share one model?
+
+[Challenge 1](https://github.com/inferphysics/lamport/issues/32). Qwen3-4B, two L40S without NVLink,
+vLLM 0.34.0, Lamport 0.5.0. The [protocol](PROTOCOL.md) and the [predictions](predictions.json) were
+published in `8236325`, before the study's first run.
+
+**`lamport plan` picks tensor parallelism (TP2) at all eight points. Two full copies (DP2) were
+faster at five of them, by 5% to 84%.** TP2 was faster at two points and equal at one. The planner
+ranks splits by one decode step. It leaves out the time spent reading prompts, and that is where
+TP2 falls behind.
+
+![Output tokens/s of DP2, PP2 and prefill/decode relative to TP2](figure.svg)
+
+## Scored result
+
+Two H100 with NVLink, 1,024 tokens in, 256 out, 128 users, stock `lamport bench ab`. The plan is
+DP2 and the engine default is TP2. Lamport called them a tie before the run.
+
+| Pair | Output tokens/s, plan / default (95%) | |
+|---|---|---|
+| **Default first (scored)** | **1.050 (0.822 to 1.331)** | no significant difference |
+| Plan first | 1.038 (0.834 to 1.343) | no significant difference |
+| Default against default | 1.000 (0.752 to 1.300) | control |
+
+Each side had 640 counted requests, and none failed. In the scored pair the plan's median time to
+first token was 24% lower. `ab-reversed.json` stores the second pair as default over plan (0.964);
+the table shows its inverse.
+
+## Main result
+
+Output tokens/s on two L40S, mean of four blocks. Each block is one machine and one pass over every
+setup. The ratio is DP2 over TP2, taken inside each block.
+
+| Prompt | Users | TP2 (planner's pick) | DP2 | PP2 | P/D | DP2 / TP2 (95%) | Verdict for DP2 |
+|---|---|---|---|---|---|---|---|
+| 1,024 | 32 | **1,873** | 1,693 | 1,552 | 1,467 | 0.904 (0.880 to 0.928) | slower |
+| 1,024 | 64 | 2,328 | **2,447** | 2,276 | 1,941 | 1.051 (1.026 to 1.077) | faster |
+| 1,024 | 96 | 2,495 | **2,852** | 2,703 | 2,292 | 1.143 (1.116 to 1.171) | faster |
+| 1,024 | 128 | 2,472 | **3,126** | 2,997 | 2,491 | 1.265 (1.238 to 1.293) | faster |
+| 64 | 128 | **8,046** | 7,132 | 6,528 | 6,130 | 0.887 (0.859 to 0.915) | slower |
+| 256 | 128 | 5,731 | 5,741 | 5,371 | 4,794 | 1.002 (0.974 to 1.030) | about equal |
+| 2,048 | 128 | 1,012 | **1,864** | 1,806 | 1,409 | 1.843 (1.821 to 1.865) | faster |
+| chat mix | 128 | 1,493 | **1,964** | 1,708 | 1,764 | 1.317 (1.225 to 1.417) | faster |
+
+- At 64 users the gain is 5.1%, just over the 5% the protocol asks for.
+- At 2,048 tokens the planner does report DP2 as a tie.
+- DP2 catches TP2 at 46 to 53 users with 1,024-token prompts.
+- DP2's median time to first token was never worse than TP2's (0.63 to 0.99 of it).
+- P/D is prefill/decode: one GPU reads prompts, the other writes answers. At 2,048 tokens it beats
+  TP2 on throughput (1.39x), but its median first token takes 4.3 times as long.
+
+156 runs, 67,584 counted requests, none failed or ended short. Eleven answers were complete but had
+no visible text (protocol change 1).
+
+## What I predicted
+
+| | Prediction | Result |
+|---|---|---|
+| 1 | DP2/TP2 rises with users; 1.17 at 64, 1.29 at 96, equal near 36 | It rises, but I was too high: 1.05, 1.14, equal at 46 to 53 |
+| 2 | DP2/TP2 rises with prompt length | **Right:** 0.89 at 64 tokens, 1.84 at 2,048 |
+| 3 | DP2 is at least 5% faster on the chat mix | **Right:** 1.32 |
+| 4 | P/D beats TP2 and loses to DP2 at 1,024 tokens, 128 users | **Half wrong:** it loses to DP2 and ties TP2 (1.008) |
+| 5 | PP2 is the slowest main setup at every point | **Wrong:** it is the slowest at none, and beats TP2 at four |
+| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **Right:** TP2 changed by less than 0.5%; P/D falls to 0.39 to 0.71 of its speed |
+| 7 | Running TP2 again gives the same result within 2% | **Right:** 1.004 (0.989 to 1.019) |
+
+## Why TP2 falls behind
+
+*`why.py`, added after seeing the results.* With 128 users, only the prompt length changes here:
+
+| Prompt | Prompt tokens per step, TP2 / each DP2 server | Time between tokens, TP2 / DP2 | TP2 minus DP2 |
+|---|---|---|---|
+| 64 | 32 / 16 | 15.2 / 17.4 ms | -2.2 ms |
+| 256 | 125 / 63 | 20.7 / 21.1 ms | -0.4 ms |
+| 1,024 | 482 / 248 | 46.3 / 37.6 ms | +8.6 ms |
+| 2,048 | 917 / 483 | 110.1 / 61.8 ms | +48.3 ms |
+
+With almost no prompt to read, TP2 is faster, as the planner says. The more prompt each step reads,
+the further TP2 falls behind, although both setups read about the same number of tokens per step
+over the two GPUs. The copy route between the GPUs isn't the cause: forcing NCCL to copy directly
+changed TP2 by less than 0.5%. The counters can't split the rest into compute, all-reduce and fixed
+costs, so I don't claim which one it is.
+
+## Two changes this supports
+
+**1. Count prompt reading when ranking splits.** A server with `n` users finishes `n` requests in
+`output` decode steps plus `n` prompt reads. That takes two evaluations of the existing cost model
+and no new constants. It was fixed in `predict.py` before the study.
+
+| Ranking | Right or tied, of 8 points | Median error of DP2/TP2 |
+|---|---|---|
+| One decode step (today) | 3 / 3 | 31% / 33% |
+| **Decode plus prompt reading** | **7 / 7** | **6% / 14%** |
+| Lamport's simulator | 8 / 7 | 3% / 10% |
+
+Each cell is uncalibrated / with the public SGLang calibration. The simulator is more accurate and
+costs more. This is the throughput side of
+[#245](https://github.com/inferphysics/lamport/issues/245). Miniswarm reported the gap between the
+planner and the simulator first, in [#225](https://github.com/inferphysics/lamport/issues/225).
+
+**2. Price PP with one batch per stage for vLLM.** *Found after seeing the results, so it needs its
+own test.* vLLM keeps two batches moving through two stages: PP2 ran about twice as many steps as
+TP2 for the same requests. Lamport assumes one batch unless `--groups` says otherwise. With two, the
+uncalibrated model's median error for PP2/TP2 falls from 41% to 2% (56% to 18% with the SGLang
+calibration). Run `pp_two_batches.py` to see it.
+
+Neither change predicts the size of the gap at 2,048 tokens. They give 1.12 to 1.17 for DP2/TP2, and
+I measured 1.84.
+
+## Limits
+
+- One model, one GPU type, one cloud, one evening. I don't claim this for other hardware. On two
+  H100 with NVLink the same two splits were too close to separate.
+- Prompts are random tokens with no shared prefix, and the load is a closed loop.
+- TP2 varies between machines more than DP2. At every fixed prompt length it was 3% to 4% slower in
+  block 0 than in the other blocks, and it was 7% slower in my pilot earlier that day (2,293
+  against a mean of 2,472). DP2 stayed within 1.5% in both cases. I don't know why; Modal hides the
+  CPU model. This is why my pilot showed a larger DP2 gain (1.38) than the study.
+- I stopped a first attempt at all four blocks because repeated prompts were hitting the prefix
+  cache. Its 21 results are in `data/stopped-first-attempt.json`, and the reason is in protocol
+  change 3.
+
+## Check it
+
+From the repository root, with Lamport 0.5.0 installed and no GPU:
+
+```sh
+python experiments/hackathon/score.py bench experiments/two_gpu_split/data/h100/ab.json
+cd experiments/two_gpu_split
+python collect.py unpack data /tmp/two_gpu_split
+python analysis.py /tmp/two_gpu_split          # every table above, all blocks
+python why.py /tmp/two_gpu_split               # where TP2 loses time
+python pp_two_batches.py data/analysis.json    # PP with one and with two batches
+python predict.py /tmp/predictions.json        # the predictions, again
+```
+
+To measure it again on [Modal](https://modal.com) (my runs cost $25 in total, failed starts
+included):
+
+```sh
+modal run experiments/two_gpu_split/smoke_modal.py::fetch         # the model, once
+modal run experiments/two_gpu_split/study_modal.py --block 0      # then 1, 2 and 3
+modal run experiments/two_gpu_split/scored_modal.py               # the H100 pairs
+```
+
+| | |
+|---|---|
+| Study | 2x L40S 48 GB, PCIe, driver 620.70.10, 16 CPU cores, 32 GiB |
+| Scored pair | 2x H100 80 GB HBM3, NVLink, driver 620.70.10 |
+| Software | vLLM 0.34.0, torch 2.14.0, NCCL 2.30.7, NIXL 1.5.2, UCX 1.23.0 |
+| Model | `Qwen/Qwen3-4B` at `1cfa9a7208912126459214e8b04321603b3df60c`, BF16 |
+
+| Path | What it holds |
+|---|---|
+| `data/records.json.gz`, `data/runs.json` | every counted request; each run's summary and vLLM's counters |
+| `data/h100/` | the scored pair, the reversed pair, the control, and their logs |
+| `data/logs/`, `data/machines/` | server logs of all four blocks; packages and drivers |
+| `data/pilot/`, `data/routes/` | the pilot; the copy-speed test and the proof of each copy route |
+| `study.py`, `scored.py` | every setup, point, order and seed |
+| `h100/` | the plan, the default and the machine file for the scored pair |
+
+I used an AI agent (Claude Code) for code, analysis and drafting. I am responsible for all of it.
