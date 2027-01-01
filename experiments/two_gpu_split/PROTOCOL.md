@@ -147,9 +147,11 @@ control run on the same machine. They are reported and not scored.
    started. On two H100, vLLM's all-reduce is a FlashInfer kernel that needs a compiler or
    downloaded kernels, and my image, a plain `pip install vllm`, has neither. The engine default
    stopped with "Could not find nvcc" and no request was sent. I first planned to switch to
-   vLLM's own image, but Modal could not use it (it did not detect Python there). Instead, my image
-   now runs `flashinfer download-kernels` while it is built, the step vLLM's Dockerfile uses. The
-   launches, workload, seed and order are unchanged.
+   vLLM's own image, but Modal could not use it (it did not detect Python there). I then added
+   `flashinfer download-kernels` to my own image. The second attempt stopped with the same error,
+   because this kernel isn't in that download. The image now starts from CUDA 13.0 with its
+   compiler, as vLLM's does, and compiles the kernel while it is built. Neither attempt sent a
+   request. The launches, workload, seed and order are unchanged.
 
 3. **1 January 2027, after stopping the first attempt at all four blocks.** I gave every point of a
    block the same seed, so a server met the same prompts again at the next user count, and vLLM's
