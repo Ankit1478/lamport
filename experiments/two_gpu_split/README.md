@@ -72,7 +72,7 @@ was wrong for this machine. Its DP2/TP2 differs from these by at most 0.06.
 | 1,024 / 32 | 0.72 / 0.73 | 0.87 / 0.84 | **0.90** | 0.64 / 0.59 | **0.83** | 2,460 / 1,770 | **1,873** |
 | 1,024 / 64 | 0.81 / 0.80 | 1.02 / 0.95 | **1.05** | 0.68 / 0.62 | **0.98** | 3,165 / 2,445 | **2,328** |
 | 1,024 / 96 | 0.87 / 0.85 | 1.10 / 1.02 | **1.14** | 0.70 / 0.65 | **1.08** | 3,549 / 2,845 | **2,495** |
-| 1,024 / 128 | 0.91 / 0.89 | 1.15 / 1.06 | **1.26** | 0.71 / 0.66 | **1.21** | 3,813 / 3,131 | **2,472** |
+| 1,024 / 128 | 0.91 / 0.89 | 1.15 / 1.06 | **1.26** | 0.72 / 0.66 | **1.21** | 3,813 / 3,131 | **2,472** |
 | 64 / 128 | 0.83 / 0.80 | 0.87 / 0.83 | **0.89** | 0.69 / 0.62 | **0.81** | 11,362 / 7,945 | **8,046** |
 | 256 / 128 | 0.86 / 0.83 | 0.98 / 0.92 | **1.00** | 0.69 / 0.63 | **0.94** | 7,957 / 5,942 | **5,731** |
 | 2,048 / 128 | 0.94 / 0.92 | 1.18 / 1.13 | **1.84** | 0.75 / 0.69 | **1.79** | 2,417 / 2,003 | **1,012** |
@@ -87,14 +87,14 @@ by default. Each simulated cell is uncalibrated / with the SGLang calibration.
 
 | Prompt / users | P/D direct over TP2, simulated | measured | P/D default over TP2, simulated | measured |
 |---|---|---|---|---|
-| 1,024 / 32 | 0.75 / 0.72 | **0.78** | 0.54 / 0.56 | **0.56** |
+| 1,024 / 32 | 0.75 / 0.72 | **0.78** | 0.54 / 0.56 | **0.55** |
 | 1,024 / 64 | 0.79 / 0.74 | **0.83** | not run | not run |
 | 1,024 / 96 | 0.81 / 0.74 | **0.92** | not run | not run |
 | 1,024 / 128 | 0.81 / 0.73 | **1.01** | 0.34 / 0.40 | **0.41** |
 | 64 / 128 | 0.73 / 0.71 | **0.76** | not run | not run |
 | 256 / 128 | 0.79 / 0.74 | **0.84** | not run | not run |
-| 2,048 / 128 | 0.72 / 0.65 | **1.39** | 0.27 / 0.32 | **0.55** |
-| chat mix / 128 | 0.83 / 0.74 | **1.18** | not run | not run |
+| 2,048 / 128 | 0.73 / 0.65 | **1.39** | 0.27 / 0.32 | **0.55** |
+| chat mix / 128 | 0.83 / 0.75 | **1.18** | not run | not run |
 
 With direct reads the copy hardly matters: pricing it changes the simulated speed by less than 1%. By
 default it is the bottleneck, and Lamport shows that too. At 96 users and more with 1,024 tokens or
@@ -153,14 +153,14 @@ behind TP2 to 2% ahead. Treat its comparison with TP2 at 96 and 128 users as ope
 With almost no prompt to read, TP2 is faster, as the planner says. The more prompt each step reads,
 the further TP2 falls behind, although both setups read about the same number of tokens per step
 over the two GPUs. The counters can't split this into compute, all-reduce and fixed costs, so I don't
-claim which one it is. TP2 already had the faster copy route here.
+claim which one it is.
 
 ## Two changes this supports
 
 **1. Count prompt reading when ranking splits.** A server with `n` users finishes `n` requests in
 `output` decode steps plus `n` prompt reads. That takes two evaluations of the existing cost model
-and no new constants. I fixed it in `predict.py` before the study, after a pilot had shown me TP2 and
-DP2 at two of the eight points.
+and no new constants. I fixed it in `predict.py` before the study, after a pilot had shown me TP2
+and DP2 at two of the eight points.
 
 | Ranking | Right or tied, of 8 points | Median error of DP2/TP2 |
 |---|---|---|
@@ -169,11 +169,14 @@ DP2 at two of the eight points.
 | Lamport's simulator, as published (8,192 tokens per step) | 8 / 7 | 3% / 10% |
 | Lamport's simulator, vLLM's real limit (2,048) | 8 / 7 | 4% / 11% |
 
-Each cell is uncalibrated / with the public SGLang calibration. The simulator is more accurate and
-costs more. Related to
-[#245](https://github.com/inferphysics/lamport/issues/245), which is about ranking by time to
-first token. Miniswarm reported the gap between the
-planner and the simulator first, in [#225](https://github.com/inferphysics/lamport/issues/225).
+Each cell is uncalibrated / with the public SGLang calibration. "Tied" means the measurement called
+the point about equal. At 2,048 tokens the planner picks TP2 but lists DP2 as a tie, and I count
+that as a miss because DP2 measured 1.84x. Counted as right, today's score is 4 / 4. The simulator
+is more accurate and costs more.
+
+Miniswarm reported the gap between the planner and the simulator first, in
+[#225](https://github.com/inferphysics/lamport/issues/225). Related:
+[#245](https://github.com/inferphysics/lamport/issues/245), about ranking by time to first token.
 
 **2. Price PP with one batch per stage for vLLM.** *Found after seeing the results, so it needs its
 own test.* vLLM keeps two batches moving through two stages: PP2 ran about twice as many steps as
@@ -191,17 +194,19 @@ DP2/TP2, and I measured 1.84. The second gives 1.05 to 1.15 for PP2/TP2, and I m
 - Prompts are random tokens with no shared prefix, and the load is a closed loop.
 - **The TP2 copy-route comparison failed.** `tp2` should have used NCCL's default route through host
   memory, and `tp2-direct` the direct one. The server logs show `NCCL_P2P_LEVEL=SYS`, the direct
-  route, in every TP2 and PP2 server of all four blocks. `study.py` sets it only for `tp2-direct`. I
-  could not find what set it for the others, and a new Modal machine the next day didn't have it. So
-  the two setups were the same, and I make no claim about the route from the study. My only real
-  comparison is one run each before the study, 2,296 by default and 2,373 direct (+3.4%). DP2 was
-  therefore compared with TP2 on its faster route.
+  route, in every TP2 and PP2 server of all four blocks. `study.py` sets it only for `tp2-direct`, and
+  I could not find what set it for the others. So the two setups were the same, and I make no claim
+  about the route from the study. My only real comparison is one run each before the study: 2,296
+  tokens/s by default and 2,373 direct (+3.4%), no more than TP2 varies between machines. Every DP2
+  result on L40S is against TP2 on the direct route, not on vLLM's default one. The H100 logs don't
+  record the route.
 - TP2 and DP2 both use vLLM's default of 2,048 tokens per step **per server**, so DP2's two servers
   can read twice as many in total. I did not tune this limit for TP2. A higher one might help it.
 - TP2 varies between machines more than DP2. At every fixed prompt length it was 3% to 4% slower in
   block 0 than in the other blocks, and it was 7% slower in my pilot earlier that day (2,293
-  against a mean of 2,472). DP2 stayed within 1.5% in both cases. The copy route
-  may explain part of the second gap. I don't know the rest; Modal hides the CPU model. This is why my pilot showed a larger DP2 gain (1.38) than the study.
+  against a mean of 2,472). DP2 stayed within 1.5% in both cases. I don't know why. The copy route
+  may explain part of the second gap, and Modal hides the CPU model. This is why my pilot showed a
+  larger DP2 gain (1.38) than the study.
 - **Don't use the default-route P/D speeds at 2,048 tokens** (setup `pd`, 128 users). In blocks 0 and
   2, vLLM logged 56 and 176 requests whose KV may have expired before the decode server read it, so
   those answers may be wrong. They finished with the right number of tokens, so my client didn't
@@ -218,7 +223,7 @@ From the repository root, with Lamport 0.5.0 installed and no GPU:
 python experiments/hackathon/score.py bench experiments/two_gpu_split/data/h100/ab.json
 cd experiments/two_gpu_split
 python collect.py unpack data /tmp/two_gpu_split
-python analysis.py /tmp/two_gpu_split          # every table above, all blocks
+python analysis.py /tmp/two_gpu_split          # ratios, intervals, verdicts, ranking scores
 python recheck.py /tmp/two_gpu_split           # the same results from separate code
 python why.py /tmp/two_gpu_split               # where TP2 loses time
 python pp_two_batches.py data/analysis.json    # PP with one and with two batches
@@ -228,6 +233,7 @@ python pd_copy_time.py data/runs.json          # prefill/decode with the KV copy
 cd ../..
 lamport plan --model models/qwen3-4b --machine machines/l40sx2-pcie.yaml --concurrency 128 \
   --context 1152 --engine vllm                 # the planner's pick at 1,024 tokens, 128 users
+# add --calibration calibrations/public/l40sx2-pcie.sglang.calib.yaml for the calibrated one
 ```
 
 To measure it again on [Modal](https://modal.com) (my runs cost $25 in total, failed starts

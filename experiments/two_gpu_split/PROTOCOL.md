@@ -120,10 +120,9 @@ Separate from the study, as I said on the issue: two H100 (`H100!:2` on Modal), 
 in, 256 out, 128 users, seed 2901, stock `lamport bench ab`, with Lamport's plan against the engine
 default. The plan uses the public H100 vLLM calibration. That calibration is for the 8-GPU machine,
 so `h100/` holds a 2-GPU copy of both files with only the name, description and counts changed (see
-change 7 for one label). The
-plan is DP2, and Lamport itself calls it a tie with TP2. The first pair that finishes without
-warnings is the score, whatever it says. Then the reversed order and a default-against-default
-control run on the same machine. They are reported and not scored.
+change 7 for one label). The plan is DP2, and Lamport itself calls it a tie with TP2. The first pair
+that finishes without warnings is the score, whatever it says. Then the reversed order and a
+default-against-default control run on the same machine. They are reported and not scored.
 
 ## Rules for trouble
 
@@ -173,10 +172,11 @@ control run on the same machine. They are reported and not scored.
    I had seen, and said "about 20 points".
 
 4. **1 January 2027, after the study finished.** I added `why.py`, `pp_two_batches.py` and
-   `figure.py`. I had added `collect.py`, which only packs the data, while the last blocks ran. The first two look for reasons in data I had already seen, so they are
-   explanations and not tests, and the README labels them that way. The predictions and
-   the points are as published before the first run. `analysis.py` changed once, as change 1 says:
-   it counts complete answers without visible text separately from failures.
+   `figure.py`. I had added `collect.py`, which only packs the data, while the last blocks ran.
+   `why.py` and `pp_two_batches.py` look for reasons in data I had already seen, so they are
+   explanations and not tests, and the README labels them that way. The predictions and the points
+   are as published before the first run. `analysis.py` changed once, as change 1 says: it counts
+   complete answers without visible text separately from failures.
 
 5. **2 January 2027, after the results were written up.** I added `recheck.py`, which repeats the
    results without `analysis.py` and over a second time window. It also found a vLLM warning in the

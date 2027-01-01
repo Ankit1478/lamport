@@ -59,7 +59,7 @@ def main(source: Path, out: Path | None) -> None:
         for p in study.POINTS:
             row = {s: speed[c, p, s] / speed[c, p, "tp2"] for s in SETUPS[1:]}
             rows.append({"calibration": c, "point": p, "tp2_tok_s": round(speed[c, p, "tp2"]),
-                         **{s: round(v, 3) for s, v in row.items()}})  # fmt: skip
+                         **{s: round(v, 4) for s, v in row.items()}})  # fmt: skip
             print(f"| {c} | {p[0] or 'mix'} | {p[2]} | {speed[c, p, 'tp2']:.0f} | "
                   + " | ".join(f"{v:.2f}" for v in row.values()) + " |")  # fmt: skip
     for c in predict.CALIBRATIONS:

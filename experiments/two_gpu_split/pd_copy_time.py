@@ -67,8 +67,8 @@ def main(source: Path, out: Path | None) -> None:
         assert real and base
         rows.append({"calibration": calibration, "point": point, "copy": route,
                      "simulated_tok_s": round(speed), "measured_tok_s": round(real),
-                     "simulated_over_tp2": round(speed / tp2, 3),
-                     "measured_over_tp2": round(real / base, 3)})  # fmt: skip
+                     "simulated_over_tp2": round(speed / tp2, 4),
+                     "measured_over_tp2": round(real / base, 4)})  # fmt: skip
     print("| calibration | prompt | users | KV copy | P/D tokens/s, simulated | measured "
           "| P/D / TP2, simulated | measured |")  # fmt: skip
     print("|---|---|---|---|---|---|---|---|")
