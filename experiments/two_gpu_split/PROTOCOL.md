@@ -192,13 +192,23 @@ default-against-default control run on the same machine. They are reported and n
    - **The TP2 copy-route comparison is void.** This file says `tp2` uses vLLM's default route. The
      logs of all four blocks show `NCCL_P2P_LEVEL=SYS`, the direct route, in `tp2`, `tp2-again`,
      `tp2-direct` and `pp2`. `study.py` sets it only for `tp2-direct`, and I could not find what set
-     it for the rest. The early check had shown the default route, and I did not check it again in
-     the blocks. The README makes no claim from `tp2` against `tp2-direct`.
+     it for the rest (change 8 has the cause). The early check had shown the default route, and I did
+     not check it again in the blocks. The README makes no claim from `tp2` against `tp2-direct`.
    - `predict.py` gave the simulator 8,192 tokens per step. vLLM used 2,048 on these GPUs.
      `simulator_2048.py` repeats the simulator with 2,048. `predictions.json` is unchanged.
    - The H100 machine copy is from before #515, so it differs from the file at `4699049` in one more
      place: the confidence label of the compute figures (`vendor_doc`, now `assumed`). No
      number differs.
+
+8. **2 January 2027, written before the run it describes.** Modal set the copy route. A new container
+   with the study's image and size had `NCCL_P2P_LEVEL=SYS` in its environment before any of my code
+   ran. A smaller container earlier that night, and the check before the study, did not have it.
+
+   I now repeat the comparison that failed, with `routes.py`. It removes the variable, then runs
+   `tp2` and `tp2-direct` through `study.py` on one machine, at the same three points. Two machines
+   do this, one in each order. The run stops if a server log shows the wrong route. Prediction 6
+   stands: direct copies make TP2 less than 5% faster. I report the result whatever it is, and it
+   changes no other number.
 
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
