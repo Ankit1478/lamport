@@ -57,6 +57,22 @@ different L40S) and is one pass over every setup. The ratio is DP2 over TP2, tak
 156 runs, 67,584 counted requests, none failed or ended short. Eleven answers were complete but had
 no visible text (protocol change 1).
 
+## Lamport's numbers beside the measurement
+
+Each Lamport cell is uncalibrated / with the public SGLang calibration, from `predictions.json`. The
+planner picks TP2 when its DP2/TP2 is below 1.
+
+| Prompt / users | DP2/TP2, planner | DP2/TP2, simulator | DP2/TP2, measured | PP2/TP2, simulator | PP2/TP2, measured | TP2 tokens/s, simulator | TP2 tokens/s, measured |
+|---|---|---|---|---|---|---|---|
+| 1,024 / 32 | 0.72 / 0.73 | 0.88 / 0.85 | **0.90** | 0.63 / 0.59 | **0.83** | 2,322 / 1,688 | **1,873** |
+| 1,024 / 64 | 0.81 / 0.80 | 1.03 / 0.96 | **1.05** | 0.66 / 0.61 | **0.98** | 2,919 / 2,277 | **2,328** |
+| 1,024 / 96 | 0.87 / 0.85 | 1.11 / 1.04 | **1.14** | 0.67 / 0.63 | **1.08** | 3,203 / 2,586 | **2,495** |
+| 1,024 / 128 | 0.91 / 0.89 | 1.16 / 1.08 | **1.26** | 0.68 / 0.64 | **1.21** | 3,373 / 2,780 | **2,472** |
+| 64 / 128 | 0.83 / 0.80 | 0.88 / 0.84 | **0.89** | 0.68 / 0.61 | **0.81** | 11,214 / 7,875 | **8,046** |
+| 256 / 128 | 0.86 / 0.83 | 0.99 / 0.92 | **1.00** | 0.68 / 0.62 | **0.94** | 7,614 / 5,729 | **5,731** |
+| 2,048 / 128 | 0.94 / 0.92 | 1.22 / 1.15 | **1.84** | 0.68 / 0.65 | **1.79** | 1,964 / 1,677 | **1,012** |
+| chat mix / 128 | 0.92 / 0.90 | 1.05 / 1.02 | **1.32** | 0.69 / 0.64 | **1.15** | 2,458 / 1,937 | **1,493** |
+
 ## What I predicted
 
 | | Prediction | Result |
