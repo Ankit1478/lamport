@@ -21,7 +21,8 @@ import study
 from lamport import simulate as sim
 
 KV_BYTES = 147_456  # per prompt token, as vLLM counted them
-RATES = {"free": None, "pd-direct": 11.6e9, "pd": 0.97e9}
+BUDGET = 2048  # tokens per step, as the server logs show
+RATES = {"tp2": None, "free": None, "pd-direct": 11.6e9, "pd": 0.97e9}
 Point = tuple[int, int, int]
 
 
@@ -30,9 +31,11 @@ def simulated(job: tuple[str, Point, str]) -> float:
     rate, slots = RATES[route], study.SLOTS
     link = sim.Link(rate, lambda prompt: sim.Wire(prompt * KV_BYTES)) if rate else None
     instances = [
-        sim.Instance("prefill", predict.plan(1), slots, 8192, devices=1, link=link),
-        sim.Instance("decode", predict.plan(1), slots, 8192, devices=1),
+        sim.Instance("prefill", predict.plan(1), slots, BUDGET, devices=1, link=link),
+        sim.Instance("decode", predict.plan(1), slots, BUDGET, devices=1),
     ]
+    if route == "tp2":  # the setup P/D is compared with
+        instances = [sim.Instance("colocated", predict.plan(2), slots, BUDGET, devices=2)]
     requests = [sim.Req(0.0, r.prompt_tokens, r.output_tokens)
                 for r in study.requests(*point, seed=predict.SEED)]  # fmt: skip
     step = sim.cached(predict.cost(calibration))
@@ -44,7 +47,6 @@ def simulated(job: tuple[str, Point, str]) -> float:
 
 def main(source: Path, out: Path | None) -> None:
     runs = json.loads(source.read_text("utf-8"))
-    saved = json.loads((Path(__file__).parent / "predictions.json").read_text("utf-8"))
 
     def measured(setup: str, p: Point) -> float | None:
         names = [f"block{b}/{setup}-p{p[0]}-o{p[1]}-c{p[2]}" for b in range(4)]
@@ -57,9 +59,9 @@ def main(source: Path, out: Path | None) -> None:
         speeds = dict(zip(jobs, pool.map(simulated, jobs), strict=True))
     rows: list[dict[str, Any]] = []
     for (calibration, point, route), speed in speeds.items():
-        tp2 = next(r["output_tok_s"] for r in saved if r["predictor"] == "simulator"
-                   and r["calibration"] == calibration and r["setup"] == "tp2"
-                   and (r["prompt"], r["output"], r["users"]) == point)  # fmt: skip
+        if route == "tp2":
+            continue
+        tp2 = speeds[calibration, point, "tp2"]
         setup = "pd-direct" if route == "free" else route
         real, base = measured(setup, point), measured("tp2", point)
         assert real and base

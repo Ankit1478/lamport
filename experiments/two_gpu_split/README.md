@@ -6,9 +6,12 @@ published in `8236325`, before the study's first run.
 
 **`lamport plan` picks tensor parallelism (TP2) at all eight points. Two full copies (DP2) were
 clearly faster at four of them, by 14% to 84%.** DP2 was also ahead at a fifth, 64 users, but only
-by about 5%, which is borderline. TP2 was faster at two points and equal at one. The planner ranks
-splits by one decode step. It leaves out the time spent reading prompts, and that is where TP2 falls
-behind.
+by about 5%, which is borderline. TP2 was faster at two points and equal at one. At one of the four,
+2,048-token prompts, the planner does list DP2 as a tie.
+
+The planner ranks splits by one decode step and leaves out the time spent reading prompts.
+[`docs/accuracy.md`](../../docs/accuracy.md) says so, and calls the serving simulator the fair
+prediction. This study measures what that costs when the planner's pick is used as it is.
 
 ![Output tokens/s of DP2, PP2 and prefill/decode relative to TP2](figure.svg)
 
@@ -32,23 +35,23 @@ the table shows its inverse.
 Output tokens/s on two L40S, mean of four blocks. Each block ran on its own pair of GPUs (eight
 different L40S) and is one pass over every setup. The ratio is DP2 over TP2, taken inside each block.
 
-| Prompt | Users | TP2 (planner's pick) | DP2 | PP2 | P/D | DP2 / TP2 (95%) | Verdict for DP2 |
+| Prompt | Users | TP2 (planner's pick) | DP2 | PP2 | P/D, direct reads on | DP2 / TP2 (95%) | Verdict for DP2 |
 |---|---|---|---|---|---|---|---|
 | 1,024 | 32 | **1,873** | 1,693 | 1,552 | 1,467 | 0.904 (0.880 to 0.928) | slower |
 | 1,024 | 64 | 2,328 | **2,447** | 2,276 | 1,941 | 1.051 (1.026 to 1.077) | faster, borderline |
 | 1,024 | 96 | 2,495 | **2,852** | 2,703 | 2,292 | 1.143 (1.116 to 1.171) | faster |
 | 1,024 | 128 | 2,472 | **3,126** | 2,997 | 2,491 | 1.265 (1.238 to 1.293) | faster |
-| 64 | 128 | **8,046** | 7,132 | 6,528 | 6,130 | 0.887 (0.859 to 0.915) | slower |
+| 64 | 128 | **8,046** | 7,132 | 6,527 | 6,130 | 0.887 (0.859 to 0.915) | slower |
 | 256 | 128 | 5,731 | 5,741 | 5,371 | 4,794 | 1.002 (0.974 to 1.030) | about equal |
 | 2,048 | 128 | 1,012 | **1,864** | 1,806 | 1,409 | 1.843 (1.821 to 1.865) | faster |
 | chat mix | 128 | 1,493 | **1,964** | 1,708 | 1,764 | 1.317 (1.225 to 1.417) | faster |
 
 - At 64 users the gain is 5.1%, just over the 5% the protocol asks for. Counted only while every user
   is busy, it is 3.6%. DP2 is ahead in all four blocks either way.
-- The planner picks TP2 at every point with the public SGLang calibration too
-  (`data/planner-again.txt`). At 2,048 tokens it reports DP2 as a tie.
+- The planner picks TP2 at every point with the public calibration for these GPUs
+  too (`data/planner-again.txt`). That one was made for SGLang; there is no vLLM one.
 - DP2 catches TP2 at 46 to 53 users with 1,024-token prompts.
-- DP2's median time to first token was never worse than TP2's (0.63 to 0.99 of it).
+- DP2's median time to first token, averaged over blocks, was 0.63 to 0.99 of TP2's.
 - P/D is prefill/decode: one GPU reads prompts, the other writes answers. At 2,048 tokens it beats
   TP2 on throughput (1.39x), but its median first token takes 4.3 times as long. There the
   decode GPU ran out of KV room and vLLM paused 14 to 28 requests per run. No TP2, DP2 or PP2 run
@@ -59,19 +62,21 @@ no visible text (protocol change 1).
 
 ## Lamport's numbers beside the measurement
 
-Each Lamport cell is uncalibrated / with the public SGLang calibration, from `predictions.json`. The
-planner picks TP2 when its DP2/TP2 is below 1.
+Each Lamport cell is uncalibrated / with the public SGLang calibration. The planner picks TP2 when
+its DP2/TP2 is below 1. The simulator columns use 2,048 tokens per step, the limit vLLM set on these
+GPUs (`simulator_2048.py`, run after the study). My published `predictions.json` used 8,192, which
+was wrong for this machine. Its DP2/TP2 differs from these by at most 0.06.
 
 | Prompt / users | DP2/TP2, planner | DP2/TP2, simulator | DP2/TP2, measured | PP2/TP2, simulator | PP2/TP2, measured | TP2 tokens/s, simulator | TP2 tokens/s, measured |
 |---|---|---|---|---|---|---|---|
-| 1,024 / 32 | 0.72 / 0.73 | 0.88 / 0.85 | **0.90** | 0.63 / 0.59 | **0.83** | 2,322 / 1,688 | **1,873** |
-| 1,024 / 64 | 0.81 / 0.80 | 1.03 / 0.96 | **1.05** | 0.66 / 0.61 | **0.98** | 2,919 / 2,277 | **2,328** |
-| 1,024 / 96 | 0.87 / 0.85 | 1.11 / 1.04 | **1.14** | 0.67 / 0.63 | **1.08** | 3,203 / 2,586 | **2,495** |
-| 1,024 / 128 | 0.91 / 0.89 | 1.16 / 1.08 | **1.26** | 0.68 / 0.64 | **1.21** | 3,373 / 2,780 | **2,472** |
-| 64 / 128 | 0.83 / 0.80 | 0.88 / 0.84 | **0.89** | 0.68 / 0.61 | **0.81** | 11,214 / 7,875 | **8,046** |
-| 256 / 128 | 0.86 / 0.83 | 0.99 / 0.92 | **1.00** | 0.68 / 0.62 | **0.94** | 7,614 / 5,729 | **5,731** |
-| 2,048 / 128 | 0.94 / 0.92 | 1.22 / 1.15 | **1.84** | 0.68 / 0.65 | **1.79** | 1,964 / 1,677 | **1,012** |
-| chat mix / 128 | 0.92 / 0.90 | 1.05 / 1.02 | **1.32** | 0.69 / 0.64 | **1.15** | 2,458 / 1,937 | **1,493** |
+| 1,024 / 32 | 0.72 / 0.73 | 0.87 / 0.84 | **0.90** | 0.64 / 0.59 | **0.83** | 2,460 / 1,770 | **1,873** |
+| 1,024 / 64 | 0.81 / 0.80 | 1.02 / 0.95 | **1.05** | 0.68 / 0.62 | **0.98** | 3,165 / 2,445 | **2,328** |
+| 1,024 / 96 | 0.87 / 0.85 | 1.10 / 1.02 | **1.14** | 0.70 / 0.65 | **1.08** | 3,549 / 2,845 | **2,495** |
+| 1,024 / 128 | 0.91 / 0.89 | 1.15 / 1.06 | **1.26** | 0.71 / 0.66 | **1.21** | 3,813 / 3,131 | **2,472** |
+| 64 / 128 | 0.83 / 0.80 | 0.87 / 0.83 | **0.89** | 0.69 / 0.62 | **0.81** | 11,362 / 7,945 | **8,046** |
+| 256 / 128 | 0.86 / 0.83 | 0.98 / 0.92 | **1.00** | 0.69 / 0.63 | **0.94** | 7,957 / 5,942 | **5,731** |
+| 2,048 / 128 | 0.94 / 0.92 | 1.18 / 1.13 | **1.84** | 0.75 / 0.69 | **1.79** | 2,417 / 2,003 | **1,012** |
+| chat mix / 128 | 0.92 / 0.90 | 1.11 / 1.02 | **1.32** | 0.71 / 0.66 | **1.15** | 2,417 / 1,942 | **1,493** |
 
 ## KV cache: prefill/decode and copy time
 
@@ -82,18 +87,19 @@ by default. Each simulated cell is uncalibrated / with the SGLang calibration.
 
 | Prompt / users | P/D direct over TP2, simulated | measured | P/D default over TP2, simulated | measured |
 |---|---|---|---|---|
-| 1,024 / 32 | 0.76 / 0.73 | **0.78** | 0.52 / 0.55 | **0.56** |
-| 1,024 / 64 | 0.83 / 0.77 | **0.83** | not run | not run |
-| 1,024 / 96 | 0.87 / 0.80 | **0.92** | not run | not run |
-| 1,024 / 128 | 0.89 / 0.81 | **1.01** | 0.41 / 0.47 | **0.41** |
-| 64 / 128 | 0.69 / 0.69 | **0.76** | not run | not run |
+| 1,024 / 32 | 0.75 / 0.72 | **0.78** | 0.54 / 0.56 | **0.56** |
+| 1,024 / 64 | 0.79 / 0.74 | **0.83** | not run | not run |
+| 1,024 / 96 | 0.81 / 0.74 | **0.92** | not run | not run |
+| 1,024 / 128 | 0.81 / 0.73 | **1.01** | 0.34 / 0.40 | **0.41** |
+| 64 / 128 | 0.73 / 0.71 | **0.76** | not run | not run |
 | 256 / 128 | 0.79 / 0.74 | **0.84** | not run | not run |
-| 2,048 / 128 | 0.88 / 0.77 | **1.39** | 0.34 / 0.39 | **0.55** |
-| chat mix / 128 | 0.81 / 0.74 | **1.18** | not run | not run |
+| 2,048 / 128 | 0.72 / 0.65 | **1.39** | 0.27 / 0.32 | **0.55** |
+| chat mix / 128 | 0.83 / 0.74 | **1.18** | not run | not run |
 
-With direct reads the copy hardly matters: pricing it changes the simulated speed by at most 2.4%. By
-default it is the bottleneck, and Lamport shows that too. Lamport is far too low at 2,048 tokens and
-on the chat mix. The default row at 2,048 tokens has the expired-KV problem described under Limits.
+With direct reads the copy hardly matters: pricing it changes the simulated speed by less than 1%. By
+default it is the bottleneck, and Lamport shows that too. At 96 users and more with 1,024 tokens or
+longer, and on the chat mix, Lamport is too low, mostly because it expects TP2 to be faster than it
+is. The default row at 2,048 tokens has the expired-KV problem described under Limits.
 
 Lamport's KV memory estimate is close. For TP2 it gives 36.7 GiB per GPU, and vLLM reserved 37.5 GiB.
 I did not compare reused prompts (prefix caching), smaller KV formats or KV kept in CPU memory.
@@ -107,7 +113,7 @@ I did not compare reused prompts (prefix caching), smaller KV formats or KV kept
 | 3 | DP2 is at least 5% faster on the chat mix | **Right:** 1.32 |
 | 4 | P/D beats TP2 and loses to DP2 at 1,024 tokens, 128 users | **Half wrong:** it loses to DP2 and ties TP2 (1.008). It is 13% ahead of TP2 if only the busy part of the run counts |
 | 5 | PP2 is the slowest main setup at every point | **Wrong:** it is the slowest at none, and beats TP2 at four |
-| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **Right:** TP2 changed by less than 0.5%; default P/D runs at 0.41 to 0.71 of direct P/D with 1,024 tokens |
+| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **TP2: not tested**, both TP2 setups used direct copies (see Limits). **P/D: right**, default copies run at 0.41 to 0.71 of direct ones with 1,024 tokens |
 | 7 | Running TP2 again gives the same result within 2% | **Right:** 1.004 (0.989 to 1.019) |
 
 ## Checked a second way
@@ -146,25 +152,27 @@ behind TP2 to 2% ahead. Treat its comparison with TP2 at 96 and 128 users as ope
 
 With almost no prompt to read, TP2 is faster, as the planner says. The more prompt each step reads,
 the further TP2 falls behind, although both setups read about the same number of tokens per step
-over the two GPUs. The copy route between the GPUs isn't the cause: forcing NCCL to copy directly
-changed TP2 by less than 0.5%. The counters can't split the rest into compute, all-reduce and fixed
-costs, so I don't claim which one it is.
+over the two GPUs. The counters can't split this into compute, all-reduce and fixed costs, so I don't
+claim which one it is. TP2 already had the faster copy route here.
 
 ## Two changes this supports
 
 **1. Count prompt reading when ranking splits.** A server with `n` users finishes `n` requests in
 `output` decode steps plus `n` prompt reads. That takes two evaluations of the existing cost model
-and no new constants. It was fixed in `predict.py` before the study.
+and no new constants. I fixed it in `predict.py` before the study, after a pilot had shown me TP2 and
+DP2 at two of the eight points.
 
 | Ranking | Right or tied, of 8 points | Median error of DP2/TP2 |
 |---|---|---|
 | One decode step (today) | 3 / 3 | 31% / 33% |
 | **Decode plus prompt reading** | **7 / 7** | **6% / 14%** |
-| Lamport's simulator | 8 / 7 | 3% / 10% |
+| Lamport's simulator, as published (8,192 tokens per step) | 8 / 7 | 3% / 10% |
+| Lamport's simulator, vLLM's real limit (2,048) | 8 / 7 | 4% / 11% |
 
 Each cell is uncalibrated / with the public SGLang calibration. The simulator is more accurate and
-costs more. This is the throughput side of
-[#245](https://github.com/inferphysics/lamport/issues/245). Miniswarm reported the gap between the
+costs more. Related to
+[#245](https://github.com/inferphysics/lamport/issues/245), which is about ranking by time to
+first token. Miniswarm reported the gap between the
 planner and the simulator first, in [#225](https://github.com/inferphysics/lamport/issues/225).
 
 **2. Price PP with one batch per stage for vLLM.** *Found after seeing the results, so it needs its
@@ -173,18 +181,27 @@ TP2 for the same requests. Lamport assumes one batch unless `--groups` says othe
 uncalibrated model's median error for PP2/TP2 falls from 41% to 2% (56% to 18% with the SGLang
 calibration). Run `pp_two_batches.py` to see it.
 
-Neither change predicts the size of the gap at 2,048 tokens. They give 1.12 to 1.17 for DP2/TP2, and
-I measured 1.84.
+Neither change predicts the size of the gap at 2,048 tokens. The first gives 1.12 to 1.17 for
+DP2/TP2, and I measured 1.84. The second gives 1.05 to 1.15 for PP2/TP2, and I measured 1.79.
 
 ## Limits
 
 - One model, one GPU type, one cloud, one evening. I don't claim this for other hardware. On two
   H100 with NVLink the same two splits were too close to separate.
 - Prompts are random tokens with no shared prefix, and the load is a closed loop.
+- **The TP2 copy-route comparison failed.** `tp2` should have used NCCL's default route through host
+  memory, and `tp2-direct` the direct one. The server logs show `NCCL_P2P_LEVEL=SYS`, the direct
+  route, in every TP2 and PP2 server of all four blocks. `study.py` sets it only for `tp2-direct`. I
+  could not find what set it for the others, and a new Modal machine the next day didn't have it. So
+  the two setups were the same, and I make no claim about the route from the study. My only real
+  comparison is one run each before the study, 2,296 by default and 2,373 direct (+3.4%). DP2 was
+  therefore compared with TP2 on its faster route.
+- TP2 and DP2 both use vLLM's default of 2,048 tokens per step **per server**, so DP2's two servers
+  can read twice as many in total. I did not tune this limit for TP2. A higher one might help it.
 - TP2 varies between machines more than DP2. At every fixed prompt length it was 3% to 4% slower in
   block 0 than in the other blocks, and it was 7% slower in my pilot earlier that day (2,293
-  against a mean of 2,472). DP2 stayed within 1.5% in both cases. I don't know why; Modal hides the
-  CPU model. This is why my pilot showed a larger DP2 gain (1.38) than the study.
+  against a mean of 2,472). DP2 stayed within 1.5% in both cases. The copy route
+  may explain part of the second gap. I don't know the rest; Modal hides the CPU model. This is why my pilot showed a larger DP2 gain (1.38) than the study.
 - **Don't use the default-route P/D speeds at 2,048 tokens** (setup `pd`, 128 users). In blocks 0 and
   2, vLLM logged 56 and 176 requests whose KV may have expired before the decode server read it, so
   those answers may be wrong. They finished with the right number of tokens, so my client didn't
@@ -206,6 +223,11 @@ python recheck.py /tmp/two_gpu_split           # the same results from separate 
 python why.py /tmp/two_gpu_split               # where TP2 loses time
 python pp_two_batches.py data/analysis.json    # PP with one and with two batches
 python predict.py /tmp/predictions.json        # the predictions, again
+python simulator_2048.py data/analysis.json    # the simulator with vLLM's real step limit
+python pd_copy_time.py data/runs.json          # prefill/decode with the KV copy priced
+cd ../..
+lamport plan --model models/qwen3-4b --machine machines/l40sx2-pcie.yaml --concurrency 128 \
+  --context 1152 --engine vllm                 # the planner's pick at 1,024 tokens, 128 users
 ```
 
 To measure it again on [Modal](https://modal.com) (my runs cost $25 in total, failed starts
@@ -229,7 +251,7 @@ modal run experiments/two_gpu_split/scored_modal.py               # the H100 pai
 | `data/records.json.gz`, `data/runs.json` | every counted request; each run's summary and vLLM's counters |
 | `data/h100/` | the scored pair, the reversed pair, the control, and their logs |
 | `data/logs/`, `data/machines/` | server logs of all four blocks; packages and drivers |
-| `data/pilot/`, `data/routes/` | the pilot; the copy-speed test and the proof of each copy route |
+| `data/pilot/`, `data/routes/` | the pilot; the copy-speed test, and one check of each copy route before the study |
 | `study.py`, `scored.py` | every setup, point, order and seed |
 | `h100/` | the plan, the default and the machine file for the scored pair |
 

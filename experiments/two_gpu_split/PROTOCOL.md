@@ -119,7 +119,8 @@ how many points they call correctly and on their median error.
 Separate from the study, as I said on the issue: two H100 (`H100!:2` on Modal), Qwen3-4B, 1,024
 in, 256 out, 128 users, seed 2901, stock `lamport bench ab`, with Lamport's plan against the engine
 default. The plan uses the public H100 vLLM calibration. That calibration is for the 8-GPU machine,
-so `h100/` holds a 2-GPU copy of both files with only the name, description and counts changed. The
+so `h100/` holds a 2-GPU copy of both files with only the name, description and counts changed (see
+change 7 for one label). The
 plan is DP2, and Lamport itself calls it a tie with TP2. The first pair that finishes without
 warnings is the score, whatever it says. Then the reversed order and a default-against-default
 control run on the same machine. They are reported and not scored.
@@ -171,8 +172,8 @@ control run on the same machine. They are reported and not scored.
    *Corrected later the same day:* the first version of this note listed only some of the results
    I had seen, and said "about 20 points".
 
-4. **1 January 2027, after the study finished.** I added `why.py`, `pp_two_batches.py`, `figure.py`
-   and `collect.py`. The first two look for reasons in data I had already seen, so they are
+4. **1 January 2027, after the study finished.** I added `why.py`, `pp_two_batches.py` and
+   `figure.py`. I had added `collect.py`, which only packs the data, while the last blocks ran. The first two look for reasons in data I had already seen, so they are
    explanations and not tests, and the README labels them that way. The predictions and
    the points are as published before the first run. `analysis.py` changed once, as change 1 says:
    it counts complete answers without visible text separately from failures.
@@ -186,6 +187,18 @@ control run on the same machine. They are reported and not scored.
 6. **2 January 2027.** I added `pd_copy_time.py`. The simulator numbers for P/D in `predictions.json`
    leave the KV copy free, which I had not written down. The new script prices it with the measured
    copy speeds. `predictions.json` is unchanged.
+
+7. **2 January 2027, after a review of the finished entry.**
+   - **The TP2 copy-route comparison is void.** This file says `tp2` uses vLLM's default route. The
+     logs of all four blocks show `NCCL_P2P_LEVEL=SYS`, the direct route, in `tp2`, `tp2-again`,
+     `tp2-direct` and `pp2`. `study.py` sets it only for `tp2-direct`, and I could not find what set
+     it for the rest. The early check had shown the default route, and I did not check it again in
+     the blocks. The README makes no claim from `tp2` against `tp2-direct`.
+   - `predict.py` gave the simulator 8,192 tokens per step. vLLM used 2,048 on these GPUs.
+     `simulator_2048.py` repeats the simulator with 2,048. `predictions.json` is unchanged.
+   - The H100 machine copy is from before #515, so it differs from the file at `4699049` in one more
+     place: the confidence label of the compute figures (`vendor_doc`, now `assumed`). No
+     number differs.
 
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
