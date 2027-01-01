@@ -26,6 +26,7 @@ POINTS = (  # prompt tokens (0: lengths drawn from WORKLOAD), output tokens, use
     (1024, 256, 32), (1024, 256, 64), (1024, 256, 96), (1024, 256, 128),
     (64, 256, 128), (256, 256, 128), (2048, 256, 128), (0, 0, 128),
 )  # fmt: skip
+ALL_POINTS = POINTS  # seeds are numbered by position here
 SLOTS = 128
 MAIN = ("tp2", "dp2", "pd-direct", "pp2")
 ORDERS = (
@@ -176,6 +177,20 @@ def counters(urls: list[str]) -> dict[str, float]:
     return out
 
 
+def point_seed(block_seed: int, point: tuple[int, int, int]) -> int:
+    """New prompts at every point. With one seed per block, a server had already seen most of the
+    prompts of the previous point, and vLLM's prefix cache skipped reading them."""
+    return 100 * block_seed + ALL_POINTS.index(point)
+
+
+def reused_share(engine: dict[str, float]) -> float:
+    """The part of all prompt tokens that came from a server's own prefix cache."""
+    total = sum(v for k, v in engine.items() if "prompt_tokens_by_source_total" in k)
+    hits = sum(v for k, v in engine.items()
+               if "prompt_tokens_by_source_total" in k and "local_cache_hit" in k)  # fmt: skip
+    return hits / total if total else 0.0
+
+
 def moved_bytes(engine: dict[str, float]) -> float:
     return sum(v for k, v in engine.items() if "nixl_bytes_transferred_sum" in k)
 
@@ -214,12 +229,15 @@ def run_setup(
         bench.measure(targets, model, bench.requests_from(2 * SLOTS, seed + 1, prompt_tokens=512,
                       output_tokens=32)[0], SLOTS, seed=seed + 1)  # fmt: skip
         for prompt, output, users in points:
-            reqs = requests(prompt, output, users, seed)
+            at = point_seed(seed, (prompt, output, users))
+            reqs = requests(prompt, output, users, at)
             before = counters(urls)
-            res = bench.measure(targets, model, reqs, users, seed=seed)
+            res = bench.measure(targets, model, reqs, users, seed=at)
             after = counters(urls)
             res["ended_unix"] = time.time()
             res["engine"] = {k: after[k] - before.get(k, 0.0) for k in after}
+            if reused_share(res["engine"]) > 0.01:
+                raise bench.BenchError(f"{name}: prompts came from the prefix cache")
             if base == "pd" and not moved_bytes(res["engine"]):
                 raise bench.BenchError("prefill/decode ran, but NIXL reports no KV bytes moved")
             path = out / f"{name}-p{prompt}-o{output}-c{users}.json"

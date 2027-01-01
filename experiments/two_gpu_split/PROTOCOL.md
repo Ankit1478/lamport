@@ -151,5 +151,19 @@ control run on the same machine. They are reported and not scored.
    now runs `flashinfer download-kernels` while it is built, the step vLLM's Dockerfile uses. The
    launches, workload, seed and order are unchanged.
 
+3. **1 January 2027, after stopping the first attempt at all four blocks.** I gave every point of a
+   block the same seed, so a server met the same prompts again at the next user count, and vLLM's
+   prefix cache (on by default) skipped reading them. In the first attempt 84% of the prompt tokens
+   of TP2 at 64 users came from that cache (`vllm:prompt_tokens_by_source_total`). That hides the
+   very cost this study is about. I stopped all four blocks; about 20 points had finished. Now
+   every point has its own seed, the same for every setup, and a run stops if more than 1% of its
+   prompt tokens come from a server's own cache. The pilot, the copy-route check and the H100 pair
+   are not affected: their counters show no reuse, or each server runs a single point.
+
+   What I had seen before restarting, output tokens/s: PP2 1,551 at 32 users, 1,826 at 2,048 prompt
+   tokens and 1,675 on the mix (no reuse), and 2,563, 3,055 and 3,004 at 64, 96 and 128 users
+   (reused prompts, not usable); `pd-direct` 1,461 at 32 users; TP2 1,835 at 32 users. The
+   predictions above are unchanged, including the one that PP2 comes last.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
