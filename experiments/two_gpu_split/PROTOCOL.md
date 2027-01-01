@@ -143,5 +143,11 @@ control run on the same machine. They are reported and not scored.
    rerun. It is counted and reported separately. I leave Lamport's client as it is, so these
    requests stay out of the throughput of every setup: one of them moves a point by 0.2%.
 
+2. **1 January 2027, before any H100 measurement.** The first attempt at the scored pair never
+   started. On two H100, vLLM's all-reduce is a FlashInfer kernel that needs a compiler or
+   downloaded kernels, and my image, a plain `pip install vllm`, has neither. The engine default
+   stopped with "Could not find nvcc" and no request was sent. The scored pair now runs in vLLM's
+   own image, `vllm/vllm-openai:v0.34.0`. The launches, workload, seed and order are unchanged.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
