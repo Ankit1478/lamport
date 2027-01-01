@@ -38,7 +38,8 @@ image = (
     .env({"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "CUDA_HOME": "/usr/local/cuda"})
     .run_commands(
         "FLASHINFER_CUDA_ARCH_LIST=9.0a python -c "
-        "'from flashinfer.comm import trtllm_mnnvl_ar as m; m.gen_trtllm_mnnvl_comm_module().build()'",
+        "'from flashinfer.comm import trtllm_mnnvl_ar as m; "
+        "m.gen_trtllm_mnnvl_comm_module().build()'",
         'find / -name "*mnnvl*.so" -not -path "/proc/*" | tee /kernel.txt; test -s /kernel.txt',
     )
     .add_local_file(HERE / "scored.py", f"{ROOT}/scored.py")
