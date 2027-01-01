@@ -35,8 +35,6 @@ image = (
     .env({"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "UCX_NET_DEVICES": "all"})
     .add_local_file(HERE / "study.py", f"{ROOT}/study.py")
     .add_local_file(HERE / "copytest.py", f"{ROOT}/copytest.py")
-    .add_local_file(HERE / "scored.py", f"{ROOT}/scored.py")
-    .add_local_dir(HERE / "h100", f"{ROOT}/h100")
     .add_local_file(
         HERE / "../../workloads/azure-conv-2023.yaml",
         "/work/workloads/azure-conv-2023.yaml",
@@ -143,55 +141,6 @@ def direct_check() -> bytes:
     return _run(0, False, direct=True)
 
 
-# On two H100, vLLM's all-reduce is a FlashInfer kernel that is compiled or downloaded at run time.
-# A plain pip install has neither the compiler nor the kernels; vLLM's own image has both.
-official = (
-    modal.Image.from_registry("vllm/vllm-openai:v0.34.0")
-    .entrypoint([])
-    .run_commands(f"python3 -m pip install '{WHEEL}' || uv pip install --system '{WHEEL}'")
-    .env({"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1"})
-    .add_local_file(HERE / "scored.py", f"{ROOT}/scored.py")
-    .add_local_dir(HERE / "h100", f"{ROOT}/h100")
-)
-
-
-@app.function(image=official, timeout=5 * 60, retries=0, volumes={"/models": models})
-def preflight_scored() -> str:
-    """No GPU: the image has the engine, its compiler, Lamport, the launches and the model."""
-    import importlib.metadata as md
-    import shutil
-
-    sys.path.insert(0, ROOT)
-    import scored as s
-
-    found = {x: shutil.which(x) for x in ("vllm", "nvcc", "ninja", "g++")}
-    files = [s.HERE / "plan.vllm.json", s.HERE / "default.vllm.json", Path(LOCAL, "config.json")]
-    missing = [x for x, path in found.items() if not path] + [
-        str(f) for f in files if not f.exists()
-    ]
-    if missing:
-        raise RuntimeError(f"missing: {missing}")
-    versions = {p: md.version(p) for p in ("vllm", "lamport", "torch", "flashinfer-python")}
-    return f"preflight ok: {versions}"
-
-
-# "!": never upgraded to H200
-@app.function(timeout=35 * 60, **{**BOX, "gpu": "H100!:2", "image": official})
-def scored() -> bytes:
-    sys.path.insert(0, ROOT)
-    import scored as s
-
-    out = Path("/models/runs", time.strftime("scored-%Y%m%dT%H%M%SZ", time.gmtime()))
-    out.mkdir(parents=True)
-    _describe(out)
-    try:
-        s.run(LOCAL, out)
-    except Exception as e:  # return the logs of a failed run
-        (out / "error.txt").write_text(f"{type(e).__name__}: {e}\n")
-        print(f"FAILED {type(e).__name__}: {e}", flush=True)
-    return _pack(out, "scored")
-
-
 @app.function(timeout=85 * 60, **BOX)
 def study(block: int) -> bytes:
     return _run(block, False)
@@ -203,21 +152,17 @@ def main(
     check: bool = False,
     copies: bool = False,
     direct: bool = False,
-    score: bool = False,
 ) -> None:
     dest = HERE / "results"
     dest.mkdir(exist_ok=True)
     if copies:
         print(preflight_copy.remote(), flush=True)
         data = copy.remote()
-    elif score:
-        print(preflight_scored.remote(), flush=True)
-        data = scored.remote()
     elif direct or check or block in range(4):
         print(preflight.remote(), flush=True)
         run = direct_check if direct else check_pd if check else None
         data = run.remote() if run else study.remote(block)
     else:
-        raise SystemExit("choose --copies, --check, --direct, --score or --block 0..3")
+        raise SystemExit("choose --copies, --check, --direct or --block 0..3")
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(dest, filter="data")
