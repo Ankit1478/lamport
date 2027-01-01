@@ -5,9 +5,10 @@ vLLM 0.34.0, Lamport 0.5.0. The [protocol](PROTOCOL.md) and the [predictions](pr
 published in `8236325`, before the study's first run.
 
 **`lamport plan` picks tensor parallelism (TP2) at all eight points. Two full copies (DP2) were
-faster at five of them, by 5% to 84%.** TP2 was faster at two points and equal at one. The planner
-ranks splits by one decode step. It leaves out the time spent reading prompts, and that is where
-TP2 falls behind.
+clearly faster at four of them, by 14% to 84%.** DP2 was also ahead at a fifth, 64 users, but only
+by about 5%, which is borderline. TP2 was faster at two points and equal at one. The planner ranks
+splits by one decode step. It leaves out the time spent reading prompts, and that is where TP2 falls
+behind.
 
 ![Output tokens/s of DP2, PP2 and prefill/decode relative to TP2](figure.svg)
 
@@ -28,13 +29,13 @@ the table shows its inverse.
 
 ## Main result
 
-Output tokens/s on two L40S, mean of four blocks. Each block is one machine and one pass over every
-setup. The ratio is DP2 over TP2, taken inside each block.
+Output tokens/s on two L40S, mean of four blocks. Each block ran on its own pair of GPUs (eight
+different L40S) and is one pass over every setup. The ratio is DP2 over TP2, taken inside each block.
 
 | Prompt | Users | TP2 (planner's pick) | DP2 | PP2 | P/D | DP2 / TP2 (95%) | Verdict for DP2 |
 |---|---|---|---|---|---|---|---|
 | 1,024 | 32 | **1,873** | 1,693 | 1,552 | 1,467 | 0.904 (0.880 to 0.928) | slower |
-| 1,024 | 64 | 2,328 | **2,447** | 2,276 | 1,941 | 1.051 (1.026 to 1.077) | faster |
+| 1,024 | 64 | 2,328 | **2,447** | 2,276 | 1,941 | 1.051 (1.026 to 1.077) | faster, borderline |
 | 1,024 | 96 | 2,495 | **2,852** | 2,703 | 2,292 | 1.143 (1.116 to 1.171) | faster |
 | 1,024 | 128 | 2,472 | **3,126** | 2,997 | 2,491 | 1.265 (1.238 to 1.293) | faster |
 | 64 | 128 | **8,046** | 7,132 | 6,528 | 6,130 | 0.887 (0.859 to 0.915) | slower |
@@ -42,12 +43,16 @@ setup. The ratio is DP2 over TP2, taken inside each block.
 | 2,048 | 128 | 1,012 | **1,864** | 1,806 | 1,409 | 1.843 (1.821 to 1.865) | faster |
 | chat mix | 128 | 1,493 | **1,964** | 1,708 | 1,764 | 1.317 (1.225 to 1.417) | faster |
 
-- At 64 users the gain is 5.1%, just over the 5% the protocol asks for.
-- At 2,048 tokens the planner does report DP2 as a tie.
+- At 64 users the gain is 5.1%, just over the 5% the protocol asks for. Counted only while every user
+  is busy, it is 3.6%. DP2 is ahead in all four blocks either way.
+- The planner picks TP2 at every point with the public SGLang calibration too
+  (`data/planner-again.txt`). At 2,048 tokens it reports DP2 as a tie.
 - DP2 catches TP2 at 46 to 53 users with 1,024-token prompts.
 - DP2's median time to first token was never worse than TP2's (0.63 to 0.99 of it).
 - P/D is prefill/decode: one GPU reads prompts, the other writes answers. At 2,048 tokens it beats
-  TP2 on throughput (1.39x), but its median first token takes 4.3 times as long.
+  TP2 on throughput (1.39x), but its median first token takes 4.3 times as long. There the
+  decode GPU ran out of KV room and vLLM paused 14 to 28 requests per run. No TP2, DP2 or PP2 run
+  had a pause.
 
 156 runs, 67,584 counted requests, none failed or ended short. Eleven answers were complete but had
 no visible text (protocol change 1).
@@ -59,10 +64,33 @@ no visible text (protocol change 1).
 | 1 | DP2/TP2 rises with users; 1.17 at 64, 1.29 at 96, equal near 36 | It rises, but I was too high: 1.05, 1.14, equal at 46 to 53 |
 | 2 | DP2/TP2 rises with prompt length | **Right:** 0.89 at 64 tokens, 1.84 at 2,048 |
 | 3 | DP2 is at least 5% faster on the chat mix | **Right:** 1.32 |
-| 4 | P/D beats TP2 and loses to DP2 at 1,024 tokens, 128 users | **Half wrong:** it loses to DP2 and ties TP2 (1.008) |
+| 4 | P/D beats TP2 and loses to DP2 at 1,024 tokens, 128 users | **Half wrong:** it loses to DP2 and ties TP2 (1.008). It is 13% ahead of TP2 if only the busy part of the run counts |
 | 5 | PP2 is the slowest main setup at every point | **Wrong:** it is the slowest at none, and beats TP2 at four |
-| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **Right:** TP2 changed by less than 0.5%; P/D falls to 0.39 to 0.71 of its speed |
+| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **Right:** TP2 changed by less than 0.5%; default P/D runs at 0.41 to 0.71 of direct P/D with 1,024 tokens |
 | 7 | Running TP2 again gives the same result within 2% | **Right:** 1.004 (0.989 to 1.019) |
+
+## Checked a second way
+
+*`recheck.py`, added after the study.* It shares no code with `analysis.py`. It recomputes all 156
+speeds from the raw request times, and the largest gap is 0.0001%. All setups of a block got the same
+requests. No prompt token came from a server's own prefix cache.
+
+It also repeats the ratios with the slow start and the tail of each run left out:
+
+| Prompt / users | DP2 / TP2, whole run | DP2 / TP2, every user busy |
+|---|---|---|
+| 1,024 / 32 | 0.904 | 0.903 |
+| 1,024 / 64 | 1.051 | 1.036 |
+| 1,024 / 96 | 1.143 | 1.122 |
+| 1,024 / 128 | 1.265 | 1.238 |
+| 64 / 128 | 0.887 | 0.890 |
+| 256 / 128 | 1.002 | 0.997 |
+| 2,048 / 128 | 1.843 | 1.778 |
+| chat mix / 128 | 1.317 | 1.396 |
+
+For DP2 and PP2 the winning side is the same at every point where the protocol calls a winner. P/D
+depends more on how the run is counted. It gains 2% to 14% this way, and at 96 users it goes from 8%
+behind TP2 to 2% ahead. Treat its comparison with TP2 at 96 and 128 users as open.
 
 ## Why TP2 falls behind
 
@@ -116,6 +144,10 @@ I measured 1.84.
   block 0 than in the other blocks, and it was 7% slower in my pilot earlier that day (2,293
   against a mean of 2,472). DP2 stayed within 1.5% in both cases. I don't know why; Modal hides the
   CPU model. This is why my pilot showed a larger DP2 gain (1.38) than the study.
+- **Don't use the default-route P/D speeds at 2,048 tokens** (setup `pd`, 128 users). In blocks 0 and
+  2, vLLM logged 56 and 176 requests whose KV may have expired before the decode server read it, so
+  those answers may be wrong. They finished with the right number of tokens, so my client didn't
+  count them as failures. No other setup or point has this warning, and no conclusion here uses it.
 - I stopped a first attempt at all four blocks because repeated prompts were hitting the prefix
   cache. Its 21 results are in `data/stopped-first-attempt.json`, and the reason is in protocol
   change 3.
@@ -129,6 +161,7 @@ python experiments/hackathon/score.py bench experiments/two_gpu_split/data/h100/
 cd experiments/two_gpu_split
 python collect.py unpack data /tmp/two_gpu_split
 python analysis.py /tmp/two_gpu_split          # every table above, all blocks
+python recheck.py /tmp/two_gpu_split           # the same results from separate code
 python why.py /tmp/two_gpu_split               # where TP2 loses time
 python pp_two_batches.py data/analysis.json    # PP with one and with two batches
 python predict.py /tmp/predictions.json        # the predictions, again

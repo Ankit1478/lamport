@@ -177,5 +177,11 @@ control run on the same machine. They are reported and not scored.
    the points are as published before the first run. `analysis.py` changed once, as change 1 says:
    it counts complete answers without visible text separately from failures.
 
+5. **2 January 2027, after the results were written up.** I added `recheck.py`, which repeats the
+   results without `analysis.py` and over a second time window. It also found a vLLM warning in the
+   logs of `pd` at 2,048 tokens in blocks 0 and 2: the KV of 56 and 176 requests may have expired
+   before it was read. Those answers were complete, so the rerun rule did not trigger, but they may
+   be wrong. I did not run the blocks again. The README says not to use that point.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
