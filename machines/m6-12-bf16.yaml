@@ -1,0 +1,44 @@
+# Single-device BF16 resident profile. Recompute via experiments/m6_bf16/replay.py.
+# Method and layout follow machines/m4-pro-20-bf16.yaml (#371).
+schema: machine-v1
+name: m6-12-bf16
+description: "Apple M6, 12 GPU cores, 24 GiB unified memory. MLX BF16 resident working set."
+cost_kind: layerwise
+device_count: 1
+device:
+  paths:
+    - id: unified_bus
+      read_bytes_per_s: 144600000000.0
+      source:
+        ref: "experiments/m6_bf16/raw-{0,1,2}.json, read-512. Logical input bytes of a 512 MiB FP32 reduction per synchronized wall second, median of three process medians."
+        confidence: measured
+  tiers:
+    - name: unified
+      kind: lpddr
+      path: unified_bus
+      capacity_bytes: 19069665280
+      kv_formats: [bf16]
+      uses: [weights, kv, scratch]
+      source:
+        ref: "experiments/m6_bf16/raw-{0,1,2}.json, host.recommended from mlx.core.device_info. The Metal working set budget is shared by weights, KV and scratch. host.memory_size and host.hw_memsize both report 25769803776 physical bytes."
+        confidence: measured
+  compute:
+    peak_flops_per_s: {bf16: 18907000000000.0}
+    efficiency: {decode: 0.43483, prefill: 0.88548, attention: 0.68838}
+    source:
+      ref: "experiments/m6_bf16/raw-{0,1,2}.json and replay.py. Best achieved dense BF16 rate (gemm-3072). Efficiencies are aggregate useful FLOP/s divided by that rate for decode-*, prefill-* and attention-* respectively."
+      confidence: measured
+topology:
+  - level: package
+    devices: 1
+    bytes_per_s: 0
+    hop_ns: 0
+    source:
+      ref: "experiments/m6_bf16/raw-{0,1,2}.json, host.gpu_count from mx.device_count(mx.gpu). One visible GPU, no inter-device traffic or hops."
+      confidence: measured
+capabilities:
+  hal_level: 0
+  decode_from_host: false
+source:
+  ref: "experiments/m6_bf16/README.md, capture.py and experiments/m6_bf16/raw-{0,1,2}.json. MLX 0.32.5 on macOS 27.0 (26A8425), Mac18,1. Measured 2027-01-01. One GPU and one resident tier, no distinct host tier or offload."
+  confidence: measured
