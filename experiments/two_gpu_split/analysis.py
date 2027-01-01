@@ -33,7 +33,13 @@ def load(root: Path) -> Runs:
         if m:
             point = (int(m[2]), int(m[3]), int(m[4]))
             doc = json.loads(path.read_text("utf-8"))
-            runs[int(path.parent.name[5:]), m[1], point] = doc["summary"]
+            bad = [r for r in doc["records"] if r["error"]]
+            unseen = sum(r["generated"] == r["output_tokens"] for r in bad)
+            runs[int(path.parent.name[5:]), m[1], point] = {
+                **doc["summary"],
+                "no_visible_text": unseen,
+                "failed": len(bad) - unseen,
+            }
     return runs
 
 
@@ -90,10 +96,16 @@ def main(root: Path, out: Path | None) -> None:
     runs = load(root)
     setups = sorted({s for _, s, _ in runs} - {"tp2"})
     points = list(dict.fromkeys([*LOAD, *LENGTH, MIX]))
-    errors = sum(r["errors"] + r["ended_short"] for r in runs.values())
+    errors = sum(r["failed"] + r["ended_short"] for r in runs.values())
+    unseen = sum(r["no_visible_text"] for r in runs.values())
     print(f"{len(runs)} runs, {sum(r['requests'] for r in runs.values())} counted requests, "
-          f"{errors} failed or short\n")  # fmt: skip
-    result: dict[str, Any] = {"runs": len(runs), "failed_or_short": errors, "ratios": []}
+          f"{errors} failed or short, {unseen} complete but without visible text\n")  # fmt: skip
+    result: dict[str, Any] = {
+        "runs": len(runs),
+        "failed_or_short": errors,
+        "no_visible_text": unseen,
+        "ratios": [],
+    }
     print("| prompt | users | setup | output tokens/s vs TP2 (95%) | per block | verdict |")
     print("|---|---|---|---|---|---|")
     for p in points:

@@ -131,5 +131,17 @@ control run on the same machine. They are reported and not scored.
 - No point, setup or block is removed after seeing its speed.
 - Anything I change after publishing this file goes in a "Changes" section here, with the reason.
 
+## Changes
+
+1. **1 January 2027, after the first point of the first block I ran (block 2, PP2, 64-token
+   prompts).** One of 512 requests was marked as an error, "no tokens returned". The server had
+   answered with status 200 and reported all 256 tokens. Lamport's client looks for the first piece
+   of visible text, and this answer had none. Prompts are random tokens and generation ignores the
+   end-of-text token, so a short prompt can lead to an answer made only of special tokens, which the
+   server doesn't show as text. That isn't a failure of the setup, and running the block again would
+   not remove it. A request like this (all tokens reported, no visible text) no longer triggers a
+   rerun. It is counted and reported separately. I leave Lamport's client as it is, so these
+   requests stay out of the throughput of every setup: one of them moves a point by 0.2%.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
