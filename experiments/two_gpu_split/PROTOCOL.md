@@ -193,7 +193,8 @@ default-against-default control run on the same machine. They are reported and n
      logs of all four blocks show `NCCL_P2P_LEVEL=SYS`, the direct route, in `tp2`, `tp2-again`,
      `tp2-direct` and `pp2`. `study.py` sets it only for `tp2-direct`, and I could not find what set
      it for the rest (change 8 has the cause). The early check had shown the default route, and I did
-     not check it again in the blocks. The README makes no claim from `tp2` against `tp2-direct`.
+     not check it again in the blocks. The README makes no claim from the study's `tp2` against
+     `tp2-direct`.
    - `predict.py` gave the simulator 8,192 tokens per step. vLLM used 2,048 on these GPUs.
      `simulator_2048.py` repeats the simulator with 2,048. `predictions.json` is unchanged.
    - The H100 machine copy is from before #515, so it differs from the file at `4699049` in one more
@@ -209,6 +210,12 @@ default-against-default control run on the same machine. They are reported and n
    do this, one in each order. The run stops if a server log shows the wrong route. Prediction 6
    stands: direct copies make TP2 less than 5% faster. I report the result whatever it is, and it
    changes no other number.
+
+   *Result, added after the run:* both machines came with the variable set. With it removed, `tp2`
+   copied through host memory, and the logs confirm both routes. Direct copies made TP2 6% to 10%
+   faster, so prediction 6 is wrong for TP2. The study's TP2 and PP2 had direct copies throughout.
+   What Modal gave the two containers in the first paragraph is in
+   `data/routes/modal-environment.json`.
 
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.

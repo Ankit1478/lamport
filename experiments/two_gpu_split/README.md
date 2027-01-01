@@ -7,7 +7,9 @@ published in `8236325`, before the study's first run.
 **`lamport plan` picks tensor parallelism (TP2) at all eight points. Two full copies (DP2) were
 clearly faster at four of them, by 14% to 84%.** DP2 was also ahead at a fifth, 64 users, but only
 by about 5%, which is borderline. TP2 was faster at two points and equal at one. At one of the four,
-2,048-token prompts, the planner does list DP2 as a tie.
+2,048-token prompts, the planner does list DP2 as a tie. TP2 ran with direct GPU-to-GPU copies. In my
+tests these made it 3% to 10% faster than vLLM's default, so the default would favour DP2 more
+([Copy routes](#copy-routes)).
 
 The planner ranks splits by one decode step and leaves out the time spent reading prompts.
 [`docs/accuracy.md`](../../docs/accuracy.md) says so, and calls the serving simulator the fair
@@ -35,7 +37,7 @@ the table shows its inverse.
 Output tokens/s on two L40S, mean of four blocks. Each block ran on its own pair of GPUs (eight
 different L40S) and is one pass over every setup. The ratio is DP2 over TP2, taken inside each block.
 
-| Prompt | Users | TP2 (planner's pick) | DP2 | PP2 | P/D, direct reads on | DP2 / TP2 (95%) | Verdict for DP2 |
+| Prompt | Users | TP2, the planner's pick | DP2 | PP2 | P/D | DP2 / TP2 (95%) | Verdict for DP2 |
 |---|---|---|---|---|---|---|---|
 | 1,024 | 32 | **1,873** | 1,693 | 1,552 | 1,467 | 0.904 (0.880 to 0.928) | slower |
 | 1,024 | 64 | 2,328 | **2,447** | 2,276 | 1,941 | 1.051 (1.026 to 1.077) | faster, borderline |
@@ -46,6 +48,8 @@ different L40S) and is one pass over every setup. The ratio is DP2 over TP2, tak
 | 2,048 | 128 | 1,012 | **1,864** | 1,806 | 1,409 | 1.843 (1.821 to 1.865) | faster |
 | chat mix | 128 | 1,493 | **1,964** | 1,708 | 1,764 | 1.317 (1.225 to 1.417) | faster |
 
+- TP2, PP2 and P/D all moved data straight from GPU to GPU. That isn't the default on L40S: Modal had
+  switched it on for TP2 and PP2, and I switched it on for P/D.
 - At 64 users the gain is 5.1%, just over the 5% the protocol asks for. Counted only while every user
   is busy, it is 3.6%. DP2 is ahead in all four blocks either way.
 - The planner picks TP2 at every point with the public calibration for these GPUs
@@ -65,7 +69,8 @@ no visible text (protocol change 1).
 Each Lamport cell is uncalibrated / with the public SGLang calibration. The planner picks TP2 when
 its DP2/TP2 is below 1. The simulator columns use 2,048 tokens per step, the limit vLLM set on these
 GPUs (`simulator_2048.py`, run after the study). My published `predictions.json` used 8,192, which
-was wrong for this machine. Its DP2/TP2 differs from these by at most 0.06.
+was wrong for this machine. Its DP2/TP2 differs from these by at most 0.06. The measured columns are
+the main table's, with direct copies.
 
 | Prompt / users | DP2/TP2, planner | DP2/TP2, simulator | DP2/TP2, measured | PP2/TP2, simulator | PP2/TP2, measured | TP2 tokens/s, simulator | TP2 tokens/s, measured |
 |---|---|---|---|---|---|---|---|
@@ -101,19 +106,20 @@ default it is the bottleneck, and Lamport shows that too. At 96 users and more w
 longer, and on the chat mix, Lamport is too low, mostly because it expects TP2 to be faster than it
 is. The default row at 2,048 tokens has the expired-KV problem described under Limits.
 
-Lamport's KV memory estimate is close. For TP2 it gives 36.7 GiB per GPU, and vLLM reserved 37.5 GiB.
-I did not compare reused prompts (prefix caching), smaller KV formats or KV kept in CPU memory.
+Lamport's KV memory estimate is close. For TP2 it gives 36.7 GiB per GPU, and vLLM's log ends at
+"Extended KV cache to 8528 blocks (37.48 GiB)". I did not compare reused prompts (prefix caching),
+smaller KV formats or KV kept in CPU memory.
 
 ## What I predicted
 
 | | Prediction | Result |
 |---|---|---|
-| 1 | DP2/TP2 rises with users; 1.17 at 64, 1.29 at 96, equal near 36 | It rises, but I was too high: 1.05, 1.14, equal at 46 to 53 |
+| 1 | DP2/TP2 rises with users; 1.17 at 64, 1.29 at 96, equal near 36 | It rises, but I was too high: 1.05, 1.14, equal at 46 to 53. I had worked it out from my pilot, where TP2 was slower (see Copy routes) |
 | 2 | DP2/TP2 rises with prompt length | **Right:** 0.89 at 64 tokens, 1.84 at 2,048 |
 | 3 | DP2 is at least 5% faster on the chat mix | **Right:** 1.32 |
 | 4 | P/D beats TP2 and loses to DP2 at 1,024 tokens, 128 users | **Half wrong:** it loses to DP2 and ties TP2 (1.008). It is 13% ahead of TP2 if only the busy part of the run counts |
 | 5 | PP2 is the slowest main setup at every point | **Wrong:** it is the slowest at none, and beats TP2 at four |
-| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **TP2: not tested**, both TP2 setups used direct copies (see Limits). **P/D: right**, default copies run at 0.41 to 0.71 of direct ones with 1,024 tokens |
+| 6 | Direct GPU copies make TP2 less than 5% faster; default copies slow P/D | **TP2: wrong**, they made it 6% to 10% faster in the repeat after the study (see Copy routes). **P/D: right**, default copies run at 0.41 to 0.71 of direct ones with 1,024 tokens |
 | 7 | Running TP2 again gives the same result within 2% | **Right:** 1.004 (0.989 to 1.019) |
 
 ## Checked a second way
@@ -152,8 +158,35 @@ behind TP2 to 2% ahead. Treat its comparison with TP2 at 96 and 128 users as ope
 
 With almost no prompt to read, TP2 is faster, as the planner says. The more prompt each step reads,
 the further TP2 falls behind, although both setups read about the same number of tokens per step
-over the two GPUs. The counters can't split this into compute, all-reduce and fixed costs, so I don't
-claim which one it is.
+over the two GPUs. Copying between the GPUs is part of the cost: at 2,048 tokens, changing only the
+copy route moves TP2 by 8%. The counters can't split the rest into compute, all-reduce and fixed
+costs, so I don't claim how much each one adds.
+
+## Copy routes
+
+*`routes.py`, run after the study (protocol changes 7 and 8).* On two L40S, NCCL copies through host
+memory by default. `NCCL_P2P_LEVEL=SYS` makes it copy straight from GPU to GPU. I meant to run `tp2`
+on the default and `tp2-direct` on the direct route. But Modal sets that variable itself in some
+containers (`data/routes/modal-environment.json`), and the logs show it in every TP2 and PP2 server
+of the study. So both setups used direct copies, and comparing them said nothing.
+
+I repeated the comparison with the variable removed for `tp2`, on two other machines, one in each
+order. Both had come with it set (`environment.json`), and the logs confirm each route. Output
+tokens/s, first machine / second machine:
+
+| Prompt / users | TP2, default route | TP2, direct copies | Direct over default |
+|---|---|---|---|
+| 1,024 / 32 | 1,791 / 1,788 | 1,895 / 1,895 | 1.058 / 1.060 |
+| 1,024 / 128 | 2,296 / 2,294 | 2,515 / 2,513 | 1.095 / 1.095 |
+| 2,048 / 128 | 948 / 947 | 1,021 / 1,020 | 1.077 / 1.077 |
+
+- If you run TP on L40S, `NCCL_P2P_LEVEL=SYS` is worth a try.
+- The main table gives TP2 its faster route. On the default route DP2 looks better. My pilot ran
+  stock `lamport bench ab`, and its TP2 speed at 128 users (2,290 and 2,293) matches the default
+  route here. It measured DP2/TP2 at 1.38, where the study has 1.265. At 32 users it measured 0.96,
+  where the study has 0.904.
+- The gain was smaller on a third machine: 3.4% in my one check before the study (2,296 against
+  2,373).
 
 ## Two changes this supports
 
@@ -175,7 +208,8 @@ that as a miss because DP2 measured 1.84x. Counted as right, today's score is 4 
 is more accurate and costs more.
 
 Miniswarm reported the gap between the planner and the simulator first, in
-[#225](https://github.com/inferphysics/lamport/issues/225). Related:
+[#225](https://github.com/inferphysics/lamport/issues/225), where the maintainers name the planner's
+single-step objective as what is missing. Related:
 [#245](https://github.com/inferphysics/lamport/issues/245), about ranking by time to first token.
 
 **2. Price PP with one batch per stage for vLLM.** *Found after seeing the results, so it needs its
@@ -192,21 +226,14 @@ DP2/TP2, and I measured 1.84. The second gives 1.05 to 1.15 for PP2/TP2, and I m
 - One model, one GPU type, one cloud, one evening. I don't claim this for other hardware. On two
   H100 with NVLink the same two splits were too close to separate.
 - Prompts are random tokens with no shared prefix, and the load is a closed loop.
-- **The TP2 copy-route comparison failed.** `tp2` should have used NCCL's default route through host
-  memory, and `tp2-direct` the direct one. The server logs show `NCCL_P2P_LEVEL=SYS`, the direct
-  route, in every TP2 and PP2 server of all four blocks. `study.py` sets it only for `tp2-direct`, and
-  I could not find what set it for the others. So the two setups were the same, and I make no claim
-  about the route from the study. My only real comparison is one run each before the study: 2,296
-  tokens/s by default and 2,373 direct (+3.4%), no more than TP2 varies between machines. Every DP2
-  result on L40S is against TP2 on the direct route, not on vLLM's default one. The H100 logs don't
-  record the route.
+- TP2 and PP2 did not run on vLLM's default copy route. I measured the default only for TP2, and only
+  at three points. The H100 logs don't record the route.
 - TP2 and DP2 both use vLLM's default of 2,048 tokens per step **per server**, so DP2's two servers
   can read twice as many in total. I did not tune this limit for TP2. A higher one might help it.
 - TP2 varies between machines more than DP2. At every fixed prompt length it was 3% to 4% slower in
-  block 0 than in the other blocks, and it was 7% slower in my pilot earlier that day (2,293
-  against a mean of 2,472). DP2 stayed within 1.5% in both cases. I don't know why. The copy route
-  may explain part of the second gap, and Modal hides the CPU model. This is why my pilot showed a
-  larger DP2 gain (1.38) than the study.
+  block 0 than in the other blocks, while DP2 stayed within 1.5%. I don't know why. Block 0's GPUs
+  have distant PCIe bus numbers (20 and AD), and the other blocks' are neighbours. But in the repeat,
+  a pair that isn't (AE and C0) was as fast as one that is.
 - **Don't use the default-route P/D speeds at 2,048 tokens** (setup `pd`, 128 users). In blocks 0 and
   2, vLLM logged 56 and 176 requests whose KV may have expired before the decode server read it, so
   those answers may be wrong. They finished with the right number of tokens, so my client didn't
@@ -230,19 +257,21 @@ python pp_two_batches.py data/analysis.json    # PP with one and with two batche
 python predict.py /tmp/predictions.json        # the predictions, again
 python simulator_2048.py data/analysis.json    # the simulator with vLLM's real step limit
 python pd_copy_time.py data/runs.json          # prefill/decode with the KV copy priced
+python routes.py data/routes/again             # TP2 on both copy routes
 cd ../..
 lamport plan --model models/qwen3-4b --machine machines/l40sx2-pcie.yaml --concurrency 128 \
   --context 1152 --engine vllm                 # the planner's pick at 1,024 tokens, 128 users
 # add --calibration calibrations/public/l40sx2-pcie.sglang.calib.yaml for the calibrated one
 ```
 
-To measure it again on [Modal](https://modal.com) (my runs cost $25 in total, failed starts
+To measure it again on [Modal](https://modal.com) (my runs cost $27 in total, failed starts
 included):
 
 ```sh
 modal run experiments/two_gpu_split/smoke_modal.py::fetch         # the model, once
 modal run experiments/two_gpu_split/study_modal.py --block 0      # then 1, 2 and 3
 modal run experiments/two_gpu_split/scored_modal.py               # the H100 pairs
+modal run experiments/two_gpu_split/routes_modal.py               # TP2 on both copy routes
 ```
 
 | | |
@@ -257,7 +286,7 @@ modal run experiments/two_gpu_split/scored_modal.py               # the H100 pai
 | `data/records.json.gz`, `data/runs.json` | every counted request; each run's summary and vLLM's counters |
 | `data/h100/` | the scored pair, the reversed pair, the control, and their logs |
 | `data/logs/`, `data/machines/` | server logs of all four blocks; packages and drivers |
-| `data/pilot/`, `data/routes/` | the pilot; the copy-speed test, and one check of each copy route before the study |
+| `data/pilot/`, `data/routes/` | the pilot; the copy-speed test, one check of each copy route before the study, and the repeat after it (`again/`) |
 | `study.py`, `scored.py` | every setup, point, order and seed |
 | `h100/` | the plan, the default and the machine file for the scored pair |
 

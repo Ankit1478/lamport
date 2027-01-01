@@ -45,14 +45,14 @@ def table(data: Path) -> None:
     def load(path: Path) -> Any:
         return json.loads(gzip.decompress(path.read_bytes()))
 
-    print("| ran first | prompt | users | TP2, default route | TP2, direct | default / direct |")
+    print("| ran first | prompt | users | TP2, default route | TP2, direct | direct / default |")
     print("|---|---|---|---|---|---|")
     for first in SETUPS:
         for prompt, output, users in study.EXTRA_POINTS:
             speed = [load(data / f"{first}-first" / f"{s}-p{prompt}-o{output}-c{users}.json.gz")
                      ["summary"]["output_tok_s"] for s in SETUPS]  # fmt: skip
             print(f"| {first} | {prompt} | {users} | {speed[0]:.0f} | {speed[1]:.0f} | "
-                  f"{speed[0] / speed[1]:.3f} |")  # fmt: skip
+                  f"{speed[1] / speed[0]:.3f} |")  # fmt: skip
     for first in SETUPS:
         logs = {s: route(gzip.decompress((data / f"{first}-first" / f"{s}.0.log.gz").read_bytes())
                          .decode("utf-8", "replace")) for s in SETUPS}  # fmt: skip
