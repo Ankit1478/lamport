@@ -183,5 +183,9 @@ control run on the same machine. They are reported and not scored.
    before it was read. Those answers were complete, so the rerun rule did not trigger, but they may
    be wrong. I did not run the blocks again. The README says not to use that point.
 
+6. **2 January 2027.** I added `pd_copy_time.py`. The simulator numbers for P/D in `predictions.json`
+   leave the KV copy free, which I had not written down. The new script prices it with the measured
+   copy speeds. `predictions.json` is unchanged.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.

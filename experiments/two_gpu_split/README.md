@@ -73,6 +73,31 @@ planner picks TP2 when its DP2/TP2 is below 1.
 | 2,048 / 128 | 0.94 / 0.92 | 1.22 / 1.15 | **1.84** | 0.68 / 0.65 | **1.79** | 1,964 / 1,677 | **1,012** |
 | chat mix / 128 | 0.92 / 0.90 | 1.05 / 1.02 | **1.32** | 0.69 / 0.64 | **1.15** | 2,458 / 1,937 | **1,493** |
 
+## KV cache: prefill/decode and copy time
+
+*`pd_copy_time.py`, added after seeing the results.* In P/D, each prompt's KV (151 MB for 1,024
+tokens) moves from one GPU to the other. `predict.py` left that copy free, which was my omission.
+Here Lamport's simulator gets the copy speed I measured: 11.6 GB/s with direct reads and 0.97 GB/s
+by default. Each simulated cell is uncalibrated / with the SGLang calibration.
+
+| Prompt / users | P/D direct over TP2, simulated | measured | P/D default over TP2, simulated | measured |
+|---|---|---|---|---|
+| 1,024 / 32 | 0.76 / 0.73 | **0.78** | 0.52 / 0.55 | **0.56** |
+| 1,024 / 64 | 0.83 / 0.77 | **0.83** | not run | not run |
+| 1,024 / 96 | 0.87 / 0.80 | **0.92** | not run | not run |
+| 1,024 / 128 | 0.89 / 0.81 | **1.01** | 0.41 / 0.47 | **0.41** |
+| 64 / 128 | 0.69 / 0.69 | **0.76** | not run | not run |
+| 256 / 128 | 0.79 / 0.74 | **0.84** | not run | not run |
+| 2,048 / 128 | 0.88 / 0.77 | **1.39** | 0.34 / 0.39 | **0.55** |
+| chat mix / 128 | 0.81 / 0.74 | **1.18** | not run | not run |
+
+With direct reads the copy hardly matters: pricing it changes the simulated speed by at most 2.4%. By
+default it is the bottleneck, and Lamport shows that too. Lamport is far too low at 2,048 tokens and
+on the chat mix. The default row at 2,048 tokens has the expired-KV problem described under Limits.
+
+Lamport's KV memory estimate is close. For TP2 it gives 36.7 GiB per GPU, and vLLM reserved 37.5 GiB.
+I did not compare reused prompts (prefix caching), smaller KV formats or KV kept in CPU memory.
+
 ## What I predicted
 
 | | Prediction | Result |
