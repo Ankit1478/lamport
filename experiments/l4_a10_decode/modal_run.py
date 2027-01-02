@@ -1,13 +1,11 @@
-"""Run collect.py on one rented card. Every command spends money.
+"""The card check and the practice runs, on Modal. Both commands spend money.
 
 uvx modal==1.7.1 run experiments/l4_a10_decode/modal_run.py --identify l4
-uvx modal==1.7.1 run experiments/l4_a10_decode/modal_run.py --practice l4 --round practice2
-uvx modal==1.7.1 run experiments/l4_a10_decode/modal_run.py --measure l4 --protocol SHA256
+uvx modal==1.7.1 run experiments/l4_a10_decode/modal_run.py --practice l4 --round practice4
 
 ``--identify`` checks the card, driver and engine for at most 3 minutes and times nothing.
 ``--practice`` runs at most 12 minutes, on cases that are not in the held-out split.
-``--measure`` needs the SHA-256 of the published PROTOCOL.md, runs for at most 60 minutes and
-never retries. The A10 was only used in practice runs.
+The held-out run is not made here: see vm_run.sh.
 """
 
 from __future__ import annotations
@@ -90,7 +88,6 @@ BOX = {"image": image, "cpu": 4, "memory": 16384, "retries": 0, "max_containers"
 # The timeout is the hard limit on what one call can cost.
 IDENTIFY = {"timeout": 3 * 60, **BOX}
 PRACTICE = {"timeout": 12 * 60, "volumes": {"/runs": results}, **BOX}
-MEASURE = {"timeout": 60 * 60, "volumes": {"/runs": results}, **BOX}
 
 
 def _identify(key: str) -> dict[str, object]:
@@ -115,12 +112,10 @@ def _identify(key: str) -> dict[str, object]:
     }
 
 
-def _measure(key: str, run: str, protocol: str = "", practice: str = "") -> bytes:
+def _practice(key: str, run: str, practice: str) -> bytes:
     import collect
     from cards import CARDS
 
-    if not practice and collect.sha256_file(collect.HERE / "PROTOCOL.md") != protocol:
-        raise SystemExit("PROTOCOL.md is not the published one")
     out = Path("/runs", run)
     try:
         collect.run_all(CARDS[key], Path(BENCH), Path(GGUF), out, results.commit, practice)
@@ -131,7 +126,7 @@ def _measure(key: str, run: str, protocol: str = "", practice: str = "") -> byte
     results.commit()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        tar.add(out, f"{practice}-{key}" if practice else key)
+        tar.add(out, f"{practice}-{key}")
     return buf.getvalue()
 
 
@@ -147,38 +142,29 @@ def identify_a10() -> dict[str, object]:
 
 @app.function(gpu="L4", **PRACTICE)
 def practice_l4(run: str, practice: str) -> bytes:
-    return _measure("l4", run, practice=practice)
+    return _practice("l4", run, practice)
 
 
 @app.function(gpu="A10", **PRACTICE)
 def practice_a10(run: str, practice: str) -> bytes:
-    return _measure("a10", run, practice=practice)
-
-
-@app.function(gpu="L4", **MEASURE)
-def measure_l4(run: str, protocol: str) -> bytes:
-    return _measure("l4", run, protocol)
+    return _practice("a10", run, practice)
 
 
 @app.local_entrypoint()
-def main(identify: str = "", practice: str = "", round: str = "practice", measure: str = "",
-         protocol: str = "") -> None:  # fmt: skip
-    if sum(map(bool, (identify, practice, measure))) != 1:
-        raise SystemExit("choose one of --identify, --practice or --measure, with a card")
+def main(identify: str = "", practice: str = "", round: str = "practice") -> None:
+    if bool(identify) == bool(practice):
+        raise SystemExit("choose --identify CARD or --practice CARD")
     if identify:
         found = {"l4": identify_l4, "a10": identify_a10}[identify].remote()
         for key, value in found.items():
             print(f"{key}: {value}")
         return
-    folder = f"{round}-{practice}" if practice else measure
+    folder = f"{round}-{practice}"
     if (HERE / folder).exists():
-        raise SystemExit(f"{folder}/ exists: that run was already made; see PROTOCOL.md")
+        raise SystemExit(f"{folder}/ exists: that run was already made")
     run = time.strftime(f"{folder}-%Y%m%dT%H%M%SZ", time.gmtime())
     print(f"run {run}; a copy stays in the Modal volume lamport-decode-runs", flush=True)
-    if practice:
-        data = {"l4": practice_l4, "a10": practice_a10}[practice].remote(run, round)
-    else:
-        data = {"l4": measure_l4}[measure].remote(run, protocol)
+    data = {"l4": practice_l4, "a10": practice_a10}[practice].remote(run, round)
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(HERE, filter="data")
-    print(f"saved {HERE / folder}. Do not open heldout.csv before the freeze.")
+    print(f"saved {HERE / folder}")

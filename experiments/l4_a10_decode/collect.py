@@ -87,7 +87,7 @@ GPU_FIELDS = [
     "throttle",
 ]
 TELEMETRY_FIELDS = ["utc", "phase", "split", "block", *GPU_FIELDS]
-FROZEN_CODE = ["PROTOCOL.md", "cards.py", "collect.py", "modal_run.py", "probe.py", "replay.py"]
+FROZEN_CODE = ["PROTOCOL.md", "cards.py", "collect.py", "probe.py", "replay.py", "vm_run.sh"]
 HASHED = ("fit.csv", "heldout.csv", "probe.json", "run.json")
 
 
@@ -235,7 +235,7 @@ def collect_half(card: Card, bench: Path, model: Path, out: Path, split: str, bl
 
 
 def run_all(card: Card, bench: Path, model: Path, out: Path, saved=lambda: None,
-            practice: str = "") -> None:  # fmt: skip
+            practice: str = "", host: str = "Modal") -> None:  # fmt: skip
     """One whole run on one card, in one go. ``saved`` runs after every block."""
     grid, blocks = (PRACTICE[practice], PRACTICE_BLOCKS) if practice else (GRID, BLOCKS)
     if (out / "run.json").exists():
@@ -246,6 +246,7 @@ def run_all(card: Card, bench: Path, model: Path, out: Path, saved=lambda: None,
     save_json(out / "run.json", {
         "card": card.gpu,
         "practice": practice,
+        "host": host,
         "driver": driver,
         "started_utc": utc(),
         "model_sha256": sha256_file(model),

@@ -14,6 +14,14 @@ Adapted from the [RTX 5060 Ti study](../rtx5060ti/PROTOCOL.md) by
 block order, estimator and single-shot rule are theirs. No timing from either enters this fit.
 Prepared with an AI coding assistant; the submitter pays for the hardware and is responsible.
 
+**Change 1, 2 January 2027, before any held-out point was measured: the card is rented from Google
+Cloud, not from Modal.** The run submitted to Modal at 08:36 UTC waited 23 minutes for a free L4,
+never started, wrote no file and was cancelled at 08:59 UTC. The split, main score, estimator, gates
+and exclusion rules are unchanged. The practice runs were on Modal with driver `620.70.10`, so the
+machine and the driver now differ from practice. The engine, the model file and the Linux image are
+the same. The first version of this file is in commit
+[`dbce857`](https://github.com/Ankit1478/lamport/blob/dbce857/experiments/l4_a10_decode/PROTOCOL.md).
+
 ## Split and main score
 
 | Split | Concurrent sequences | Prompt tokens per sequence | Steps | Points |
@@ -83,15 +91,22 @@ The same timings again, using batches up to 16 only, looked at afterwards:
 
 ## Hardware and engine
 
-- One `NVIDIA L4` 24 GB (58 SMs, checked against the driver; 300 GB/s nominal), rented from Modal:
-  one container with one whole card, 4 CPU cores and 16 GiB. No driver, clock or power setting is
-  changed. The driver version is recorded at the start and must stay the same. Modal chooses the
-  physical card, so it may not be the one used in practice.
+- One `NVIDIA L4` 24 GB (58 SMs, checked against the driver; 300 GB/s nominal), rented from Google
+  Cloud: one new `g2-standard-8` virtual machine in `us-central1-a` with one whole card, 8 virtual
+  CPU cores and 32 GB, Ubuntu 22.04, driver `580.196.07`. That Ubuntu is too old for this llama.cpp
+  build, so everything runs in a Docker container of `python:3.12-slim-trixie`, the base image of
+  the practice runs (`sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`).
+- No driver, clock or power setting is changed. The driver version is recorded at the start and must
+  stay the same. Nothing else runs on the machine, and its automatic updates are stopped until the
+  next boot.
+- Before this change was published, we checked there that the kit works with this driver: the engine
+  ran twice on one 32-token prompt and `probe.py` ran once. Their timings were not shown or kept.
 - llama.cpp `b13708` (commit `237d04487`), `llama-batched-bench`, the project's own Linux **CUDA
   13.5** build. #513 used the Windows build of the same release.
 - [Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base/tree/da87bfb608c14b7cf20ba1ce41287e8de496c0cd)
   converted to F16 GGUF with the converter of the same commit. Its SHA-256 goes in `run.json`.
-- Download addresses and hashes: [modal_run.py](modal_run.py).
+- Download addresses and hashes: [vm_run.sh](vm_run.sh). It accepts only a converted model file that is
+  byte for byte the one of the practice runs.
 - Flags: `-dev CUDA0 -ngl 99 -fa on -ctk f16 -ctv f16 -kvo -no-kvu -t 2 -tb 2 --poll 0
   --poll-batch 0 -b 2048 -ub 512`, with `-c` = 2816 cells x largest batch of the split.
 
@@ -101,7 +116,7 @@ the 48 MiB L2 cache.
 
 ## Repeats and order
 
-12 paired blocks, all in one container. Each block is two fresh processes, one per split. Odd
+12 paired blocks, all in one go on one machine. Each block is two fresh processes, one per split. Odd
 blocks run the fit split first, even blocks the held-out split first. Prompt and batch order rotate
 by block.
 
@@ -115,7 +130,7 @@ process. They are reported, and never used to drop data.
 
 **Limits:** these are read between processes, not under load. The card has a 72 W power limit, and
 in practice it reported the power cap as active right after most processes. Other customers may use
-the server's other cards and CPU.
+the rest of the physical server.
 
 ## Estimator
 
@@ -132,9 +147,9 @@ the server's other cards and CPU.
 - None for slow or odd values. Every completed block, row and point stays.
 - A process that fails or prints an incomplete grid records nothing. It is logged in
   `failures.txt` and the same half-block is run once more. If that fails too, the run stops.
-- The run also stops after block 1 if 12 blocks would take more than 55 minutes, and Modal ends it
-  at 60 minutes.
-- If the run stops, or Modal takes the machine away, the whole run (both splits) is discarded and
+- The run also stops after block 1 if 12 blocks would take more than 55 minutes, and the
+  launcher ends it at 60 minutes.
+- If the run stops, or the machine is lost, the whole run (both splits) is discarded and
   may be started again once from block 1, only if the cause is unrelated to the timings and no
   held-out value has been read. The write-up says so and keeps the evidence. If the second run stops
   too, the entry is reported as failed.
@@ -142,7 +157,7 @@ the server's other cards and CPU.
 ## Single shot
 
 1. Before measuring: the split, the main score and the SHA-256 of this file are posted on issue
-   #33. `modal_run.py` refuses to measure unless it is given that SHA-256.
+   #33. `vm_run.sh` refuses to measure unless it is given that SHA-256.
 2. At the end the collector writes `hashes.json`: the SHA-256 of `fit.csv`, `heldout.csv`,
    `probe.json` and `run.json`. These are posted on issue #33 before the fit. The collector prints
    no timing.

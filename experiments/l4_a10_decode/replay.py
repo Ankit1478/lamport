@@ -120,7 +120,8 @@ def predict(card: Card, calibration: str | None, p) -> tuple[float, float]:
 
 def kit(card: Card, points, tmp: Path, data: Path) -> dict:
     """The input of `lamport calibrate fit`: the probe's reads and the fit points."""
-    env = f"Linux x64 on Modal, NVIDIA {load(data / 'run.json')['driver']}, "
+    run = load(data / "run.json")
+    env = f"Linux x64 on {run.get('host', 'Modal')}, NVIDIA {run['driver']}, "
     env += "llama.cpp b13708 CUDA 13.5, F16 GGUF, f16 KV, FA on"
     doc = {
         "machine": card.machine,
