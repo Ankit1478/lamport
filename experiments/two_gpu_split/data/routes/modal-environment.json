@@ -1,5 +1,5 @@
 {
- "what": "Variables that Modal gave a new container, read before any server started. Protocol change 8.",
+ "what": "Variables in a new container, read before any server started. My image sets VLLM_NO_USAGE_STATS and UCX_NET_DEVICES; the rest are not from my code. Protocol change 8.",
  "study image, 2x L40S, 16 cores, 32 GB (pid1 is the container's first process)": {
   "env": {
    "NVIDIA_VISIBLE_DEVICES": "GPU-4b9a48c3-84d9-155b-9cf8-7835cef82192,GPU-c3b1ebf9-c7b1-ddfa-aa13-5eeb81c680a9",

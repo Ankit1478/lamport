@@ -1,6 +1,7 @@
 """TP2 on NCCL's two copy routes, again. Added after the study (protocol change 8).
 
     python routes.py data/routes/again      # the comparison, from the saved results
+    python routes.py results/routes         # the same for a new run of routes_modal.py
 
 Modal starts some containers with NCCL_P2P_LEVEL=SYS, which turns direct copies on. In the study
 that made ``tp2`` the same setup as ``tp2-direct``. Here the variable is removed first, both setups
@@ -15,7 +16,6 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
 
 import study
 
@@ -42,20 +42,22 @@ def run(first: str, model: str, out: Path, engine: str | None = None) -> None:
 
 
 def table(data: Path) -> None:
-    def load(path: Path) -> Any:
-        return json.loads(gzip.decompress(path.read_bytes()))
+    def text(path: Path) -> str:
+        packed = path.with_name(path.name + ".gz")
+        raw = gzip.decompress(packed.read_bytes()) if packed.exists() else path.read_bytes()
+        return raw.decode("utf-8", "replace")
 
     print("| ran first | prompt | users | TP2, default route | TP2, direct | direct / default |")
     print("|---|---|---|---|---|---|")
     for first in SETUPS:
         for prompt, output, users in study.EXTRA_POINTS:
-            speed = [load(data / f"{first}-first" / f"{s}-p{prompt}-o{output}-c{users}.json.gz")
-                     ["summary"]["output_tok_s"] for s in SETUPS]  # fmt: skip
+            name = f"p{prompt}-o{output}-c{users}.json"
+            runs = [json.loads(text(data / f"{first}-first" / f"{s}-{name}")) for s in SETUPS]
+            speed = [r["summary"]["output_tok_s"] for r in runs]
             print(f"| {first} | {prompt} | {users} | {speed[0]:.0f} | {speed[1]:.0f} | "
                   f"{speed[1] / speed[0]:.3f} |")  # fmt: skip
     for first in SETUPS:
-        logs = {s: route(gzip.decompress((data / f"{first}-first" / f"{s}.0.log.gz").read_bytes())
-                         .decode("utf-8", "replace")) for s in SETUPS}  # fmt: skip
+        logs = {s: route(text(data / f"{first}-first" / f"{s}.0.log")) for s in SETUPS}
         given = json.loads((data / f"{first}-first" / "environment.json").read_text("utf-8"))
         print(f"{first} first: routes in the logs {logs}; the container came with {given}")
 

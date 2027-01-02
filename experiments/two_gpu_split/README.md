@@ -48,8 +48,8 @@ different L40S) and is one pass over every setup. The ratio is DP2 over TP2, tak
 | 2,048 | 128 | 1,012 | **1,864** | 1,806 | 1,409 | 1.843 (1.821 to 1.865) | faster |
 | chat mix | 128 | 1,493 | **1,964** | 1,708 | 1,764 | 1.317 (1.225 to 1.417) | faster |
 
-- TP2, PP2 and P/D all moved data straight from GPU to GPU. That isn't the default on L40S: Modal had
-  switched it on for TP2 and PP2, and I switched it on for P/D.
+- TP2, PP2 and P/D all moved data straight from GPU to GPU. That isn't the default on these
+  machines: Modal had switched it on for TP2 and PP2, and I switched it on for P/D.
 - At 64 users the gain is 5.1%, just over the 5% the protocol asks for. Counted only while every user
   is busy, it is 3.6%. DP2 is ahead in all four blocks either way.
 - The planner picks TP2 at every point with the public calibration for these GPUs
@@ -159,20 +159,25 @@ behind TP2 to 2% ahead. Treat its comparison with TP2 at 96 and 128 users as ope
 With almost no prompt to read, TP2 is faster, as the planner says. The more prompt each step reads,
 the further TP2 falls behind, although both setups read about the same number of tokens per step
 over the two GPUs. Copying between the GPUs is part of the cost: at 2,048 tokens, changing only the
-copy route moves TP2 by 8%. The counters can't split the rest into compute, all-reduce and fixed
+route of the large copies moves TP2 by 8%. The counters can't split the rest into compute, all-reduce and fixed
 costs, so I don't claim how much each one adds.
 
 ## Copy routes
 
-*`routes.py`, run after the study (protocol changes 7 and 8).* On two L40S, NCCL copies through host
-memory by default. `NCCL_P2P_LEVEL=SYS` makes it copy straight from GPU to GPU. I meant to run `tp2`
-on the default and `tp2-direct` on the direct route. But Modal sets that variable itself in some
-containers (`data/routes/modal-environment.json`), and the logs show it in every TP2 and PP2 server
-of the study. So both setups used direct copies, and comparing them said nothing.
+*`routes.py`, run after the study (protocol changes 7 to 9).* In TP2 the two GPUs add up their partial
+results many times per step. vLLM does this directly below 8 MiB and hands larger ones to NCCL. For
+this model that means steps of more than 1,638 tokens, so steps that read a lot of prompt.
 
-I repeated the comparison with the variable removed for `tp2`, on two other machines, one in each
-order. Both had come with it set (`environment.json`), and the logs confirm each route. Output
-tokens/s, first machine / second machine:
+On these Modal machines NCCL sends those large copies through host memory by default, and
+`NCCL_P2P_LEVEL=SYS` makes it copy straight from GPU to GPU. NCCL's default depends on how the GPUs
+are connected, so another L40S server may differ. I meant to run `tp2` on the default and
+`tp2-direct` on the direct route. But Modal sets that variable itself in some containers
+(`data/routes/modal-environment.json`), and the logs show it in every TP2 and PP2 server of the
+study. So both setups used direct copies, and comparing them said nothing.
+
+I repeated the comparison with the variable removed for `tp2`, on two other pairs of GPUs, one in each
+order. Both containers had come with it set (`environment.json`), and the logs confirm each route.
+Output tokens/s, first pair / second pair:
 
 | Prompt / users | TP2, default route | TP2, direct copies | Direct over default |
 |---|---|---|---|
@@ -180,12 +185,13 @@ tokens/s, first machine / second machine:
 | 1,024 / 128 | 2,296 / 2,294 | 2,515 / 2,513 | 1.095 / 1.095 |
 | 2,048 / 128 | 948 / 947 | 1,021 / 1,020 | 1.077 / 1.077 |
 
-- If you run TP on L40S, `NCCL_P2P_LEVEL=SYS` is worth a try.
+- If you run TP without NVLink, set `NCCL_DEBUG=INFO` and look for `isAllDirectP2p` in the log. If it
+  says 0, `NCCL_P2P_LEVEL=SYS` is worth a try.
 - The main table gives TP2 its faster route. On the default route DP2 looks better. My pilot ran
   stock `lamport bench ab`, and its TP2 speed at 128 users (2,290 and 2,293) matches the default
   route here. It measured DP2/TP2 at 1.38, where the study has 1.265. At 32 users it measured 0.96,
   where the study has 0.904.
-- The gain was smaller on a third machine: 3.4% in my one check before the study (2,296 against
+- The gain was smaller on a third pair of GPUs: 3.4% in my one check before the study (2,296 against
   2,373).
 
 ## Two changes this supports
@@ -207,16 +213,19 @@ the point about equal. At 2,048 tokens the planner picks TP2 but lists DP2 as a 
 that as a miss because DP2 measured 1.84x. Counted as right, today's score is 4 / 4. The simulator
 is more accurate and costs more.
 
-Miniswarm reported the gap between the planner and the simulator first, in
-[#225](https://github.com/inferphysics/lamport/issues/225), where the maintainers name the planner's
-single-step objective as what is missing. Related:
-[#245](https://github.com/inferphysics/lamport/issues/245), about ranking by time to first token.
+Miniswarm showed the gap between the planner and the simulator first, in
+[#225](https://github.com/inferphysics/lamport/issues/225), after measuring it on four RTX 4090
+([#219](https://github.com/inferphysics/lamport/pull/219)). There the maintainers put the planner's
+missing throughput down to its single-step objective. Related:
+[#245](https://github.com/inferphysics/lamport/issues/245), about ranking by time to first token, and
+[#534](https://github.com/inferphysics/lamport/pull/534) by Swastidp, which compares TP2 with two
+copies on two Tesla T4. There the uncalibrated planner's pick was the faster one at all three loads.
 
 **2. Price PP with one batch per stage for vLLM.** *Found after seeing the results, so it needs its
 own test.* vLLM keeps two batches moving through two stages: PP2 ran about twice as many steps as
-TP2 for the same requests. Lamport assumes one batch unless `--groups` says otherwise. With two, the
-uncalibrated model's median error for PP2/TP2 falls from 41% to 2% (56% to 18% with the SGLang
-calibration). Run `pp_two_batches.py` to see it.
+TP2 for the same requests. Lamport assumes one batch unless `--groups` says otherwise. With prompt
+reading counted as above, pricing two batches cuts the median error of PP2/TP2 from 41% to 2%
+uncalibrated, and from 56% to 18% with the SGLang calibration. Run `pp_two_batches.py` to see it.
 
 Neither change predicts the size of the gap at 2,048 tokens. The first gives 1.12 to 1.17 for
 DP2/TP2, and I measured 1.84. The second gives 1.05 to 1.15 for PP2/TP2, and I measured 1.79.
@@ -227,13 +236,13 @@ DP2/TP2, and I measured 1.84. The second gives 1.05 to 1.15 for PP2/TP2, and I m
   H100 with NVLink the same two splits were too close to separate.
 - Prompts are random tokens with no shared prefix, and the load is a closed loop.
 - TP2 and PP2 did not run on vLLM's default copy route. I measured the default only for TP2, and only
-  at three points. The H100 logs don't record the route.
+  at three points. This doesn't affect the H100 pair in the same way: there vLLM's log lists an
+  NVLink all-reduce (FlashInfer) before NCCL.
 - TP2 and DP2 both use vLLM's default of 2,048 tokens per step **per server**, so DP2's two servers
   can read twice as many in total. I did not tune this limit for TP2. A higher one might help it.
-- TP2 varies between machines more than DP2. At every fixed prompt length it was 3% to 4% slower in
-  block 0 than in the other blocks, while DP2 stayed within 1.5%. I don't know why. Block 0's GPUs
-  have distant PCIe bus numbers (20 and AD), and the other blocks' are neighbours. But in the repeat,
-  a pair that isn't (AE and C0) was as fast as one that is.
+- TP2 varies between GPU pairs more than DP2. At every fixed prompt length it was 3% to 4% slower in
+  block 0 than in the other blocks, while DP2 stayed within 1.5%. I don't know why. Where the GPUs sit
+  in the server may play a part, but I didn't record enough to say.
 - **Don't use the default-route P/D speeds at 2,048 tokens** (setup `pd`, 128 users). In blocks 0 and
   2, vLLM logged 56 and 176 requests whose KV may have expired before the decode server read it, so
   those answers may be wrong. They finished with the right number of tokens, so my client didn't
@@ -273,6 +282,10 @@ modal run experiments/two_gpu_split/study_modal.py --block 0      # then 1, 2 an
 modal run experiments/two_gpu_split/scored_modal.py               # the H100 pairs
 modal run experiments/two_gpu_split/routes_modal.py               # TP2 on both copy routes
 ```
+
+Modal sets `NCCL_P2P_LEVEL=SYS` in some containers. Without it, `tp2` and `pp2` use NCCL's default
+route, and TP2 comes out slower. `isAllDirectP2p` in a server's log shows which one you got: 1 is
+direct. `python routes.py results/routes` prints the table for a new run of `routes_modal.py`.
 
 | | |
 |---|---|

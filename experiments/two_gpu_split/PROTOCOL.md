@@ -217,5 +217,17 @@ default-against-default control run on the same machine. They are reported and n
    What Modal gave the two containers in the first paragraph is in
    `data/routes/modal-environment.json`.
 
+9. **2 January 2027, corrections after another review.** No number changes.
+   - "Both are about predictions", near the top, is wrong. #225 starts from a measured pair (#219) and
+     has more measurements in its comments.
+   - "On these GPUs NCCL uses host memory by default" is true of the machines I got. NCCL decides by how
+     the GPUs are connected and by the CPU (`paths.cc`, 2.30.7), so another L40S server may differ.
+   - In changes 7 and 8, TP2's "copy route" is the route of its all-reduces of 8 MiB and more. vLLM
+     does the smaller ones directly either way.
+   - Change 8 says "two machines". I can show two different pairs of GPUs, not two different servers.
+     Its "smaller container" also had a plain image, not the study's.
+   - `data/stopped-first-attempt.json` now has the prompt-token counters behind the 84% in change 3.
+   - `routes.py` now also reads results that aren't packed.
+
 Disclosure: I use an AI agent (Claude Code) for code, analysis and drafting. I am responsible for
 all of it.
