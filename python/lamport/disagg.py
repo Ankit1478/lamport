@@ -229,7 +229,8 @@ class Sizer:
 
     # Decode plan searches per (devices, batch), and their TPOT floors (#365).
     _decode: dict[tuple[int, int], tuple[dict[str, Any], dict[str, Any]] | None]
-    _decode_floor: dict[tuple[int, int], float | None]
+    _decode_floor: dict[tuple[int, int, float | None], float | None]
+    _coloc_floor: dict[tuple[int, int], float | None]
     _pre_budget: dict[int, float]
     _all_miss: dict[int, float]  # prefill instance size: its all-miss rate
     waits: dict[tuple[str, int, int], float]  # instance key: the wait its hit rate was read at
@@ -331,7 +332,7 @@ class Sizer:
         # Linear-attention models also hand over each request's recurrent state (SSM state in
         # the plan's state format, convolution state in BF16).
         self.state_bytes = float(s["ssm_state_elements"]) * sb + float(s["conv_state_elements"]) * 2
-        self._decode, self._decode_floor = {}, {}
+        self._decode, self._decode_floor, self._coloc_floor = {}, {}, {}
         self._prefill: dict[int, tuple[dict[str, Any], dict[str, Any]] | None] = {}
         self.best: dict[str, Layout | None] = {}
 
@@ -425,13 +426,41 @@ class Sizer:
             self._prefill[p] = None if r is None else (r, r["plan"])
         return self._prefill[p]
 
-    def decode_floor(self, d: int, b: int) -> float | None:
-        """A lower bound on any decode plan's TPOT on ``d`` devices at batch ``b`` (the plan
-        search's own pruning bounds, no placement), cached; None if no split is valid."""
-        if (d, b) not in self._decode_floor:
-            self._decode_floor[(d, b)] = planner.tpot_floor(self.cm, self.base,
-                                                            self.batch_state(b), d)  # fmt: skip
-        return self._decode_floor[(d, b)]
+    def decode_floor(self, d: int, b: int, limit: float | None = None) -> float | None:
+        """A lower bound on any decode plan's TPOT on ``d`` devices at batch ``b``, cached;
+        None if no split is valid. It is the plan search's cheap pruning bound, and for splits
+        where that is below ``limit`` also the capacity-aware LP relaxation of the placement,
+        which the cheap bound can undercut by orders of magnitude when weights spill to a slow
+        tier (#365). Either way a lower bound, so skipping on it keeps the answer."""
+        key = (d, b, limit)
+        if key not in self._decode_floor:
+            self._decode_floor[key] = planner.tpot_floor(
+                self.cm, self.base, self.batch_state(b), d, mode=self.mode, limit=limit
+            )
+        return self._decode_floor[key]
+
+    def coloc_misses_tpot(self, d: int, b: int) -> bool:
+        """Whether no colocated instance with ``b`` slots on ``d`` devices can meet the TPOT
+        target, proven before its plan search (#365). Such an instance runs its batch-``b``
+        plan at ``k`` decodes on the grid ``_coloc_pool`` prices (1, 2, 4, ... and ``b``); its
+        TPOT is a mix of those steps stretched by prefill's share, so it is at least the least
+        of them. The floor bounds every split the batch-``b`` search can return at each of
+        those states, so a floor above the target means no plan at ``b`` meets it."""
+        if self.tpot is None:
+            return False
+        ks = sorted({b, *(1 << i for i in range(b.bit_length()) if 1 << i < b)})
+        if (d, b) not in self._coloc_floor:
+            self._coloc_floor[(d, b)] = planner.tpot_floor(
+                self.cm,
+                self.base,
+                self.batch_state(b),
+                d,
+                mode=self.mode,
+                limit=self.tpot,
+                eval_states=[self.batch_state(k) for k in ks],
+            )
+        floor = self._coloc_floor[(d, b)]
+        return floor is None or floor > self.tpot
 
     def decode_pool(self, d: int) -> Pool | None:
         """The decode instance on ``d`` devices at its best batch within the TPOT target.
@@ -444,7 +473,12 @@ class Sizer:
         best: Pool | None = None
         for b in self.batches():
             if (d, b) not in self._decode:
-                floor = self.decode_floor(d, b)
+                # The TPOT a plan at this batch must reach to matter: within the target, and
+                # fast enough to beat the best batch so far.
+                need = [] if self.tpot is None else [self.tpot]
+                if best is not None:
+                    need.append(b / (best.rate * self.len.output_mean))
+                floor = self.decode_floor(d, b, min(need) if need else None)
                 if floor is None or (self.tpot is not None and floor > self.tpot):
                     continue  # no plan, or none within the target
                 if best is not None and b / (floor * self.len.output_mean) <= best.rate:
@@ -792,6 +826,8 @@ class Sizer:
         best: Pool | None = None
         plans: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
         for b in self.batches():
+            if (d, b) not in self._decode and self.coloc_misses_tpot(d, b):
+                continue
             got = self.decode_plan(d, b)
             if got is None:
                 continue
@@ -1834,6 +1870,17 @@ def _handoff_words(h: dict[str, Any]) -> str:
     return "; " + ", ".join(parts) if parts else "; hand-off after prefill, no connector cost"
 
 
+def paired_binding(lay: dict[str, Any], link_requests_per_s: float) -> str:
+    """What limits a paired layout (``asdict(Layout)``): ``prefill``, ``decode`` or ``the link``,
+    whichever capacity is least. The link's waits can lower the rate slightly below the pools'
+    own (``link_bound``) while a pool is still what limits it, so the link is named only when
+    its capacity is the least."""
+    inst = lay["instances"]
+    cap = {k: inst[k] * lay["pools"][k]["rate"] for k in ("prefill", "decode")}
+    cap["the link"] = link_requests_per_s
+    return min(cap, key=lambda k: cap[k])
+
+
 def hetero_report(r: dict[str, Any]) -> str:
     """Plain-text summary of a paired-machine sizing."""
     t = r["targets"]
@@ -1863,9 +1910,10 @@ def hetero_report(r: dict[str, Any]) -> str:
     else:
         inst = lay["instances"]
         cap = {k: inst[k] * lay["pools"][k]["rate"] for k in ("prefill", "decode")}
-        bind = min(cap, key=lambda k: cap[k])
-        if lay.get("link_bound"):
-            bind = "the link"
+        bind = paired_binding(lay, link["requests_per_s"])
+        if lay.get("link_bound") and bind != "the link":
+            # The link's waits trim the rate below the pools' own, but a pool binds.
+            bind += " (the link's waits trim the rate)"
         out.append(f"paired: {lay['requests_per_s']:.2f} req/s ({inst['prefill']} prefill "
                    f"instances on the prefill machine, {inst['decode']} decode instances on the "
                    f"decode machine; {bind} binds: prefill {cap['prefill']:.2f}, decode "

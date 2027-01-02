@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 pub enum TensorClass {
     /// Token embedding table (a lookup, not a matmul).
     Embedding,
+    /// Learned absolute positions, looked up on the first stage.
+    PositionEmbedding,
+    /// Unshared projections between token width and decoder width.
+    EmbeddingProj,
     /// Output projection to the vocabulary.
     LmHead,
     /// Query/key/value projections, including MLA down/up projections.
@@ -337,6 +341,7 @@ pub enum LayerRole {
 
 /// Consecutive identical layers `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(clippy::struct_excessive_bools)] // independent norm-layout switches, not states
 pub struct LayerGroup {
     /// First layer index.
     pub start: u32,
@@ -368,6 +373,10 @@ pub struct LayerGroup {
     /// Affine LayerNorm stores a bias beside each scale (BLOOM).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub norm_bias: bool,
+    /// An MTP layer whose shared head has no final norm (ERNIE 4.5: only `mtp_emb_norm` and
+    /// `mtp_hidden_norm`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_head_norm: bool,
     /// Compressed cache entries (DeepSeek-V4 `csa` / `hca`): `ratio` tokens pooled into one entry
     /// per layer. `None` = none (the layer's KV is the MLA latent or GQA heads, read per token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +392,15 @@ pub struct ModelSource {
     pub config_sha256: String,
 }
 
+/// A learned position table and possibly narrower input and output token vectors (OPT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearnedEmbeddings {
+    /// Width of each token embedding and LM-head row.
+    pub word_dim: u32,
+    /// Rows of the position table, including any offset. Each row has hidden width.
+    pub position_rows: u32,
+}
+
 /// A model, as layer groups.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelSpec {
@@ -394,6 +412,9 @@ pub struct ModelSpec {
     pub vocab: u32,
     /// Input embedding and LM head share one matrix.
     pub tied_embeddings: bool,
+    /// Learned position and token embedding geometry, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_embeddings: Option<LearnedEmbeddings>,
     /// One extra learned scalar per output row, sharded with the LM head.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lm_head_bias: bool,
@@ -981,6 +1002,12 @@ impl LayerGroup {
         scales * (1 + u64::from(self.norm_bias))
     }
 
+    /// Hidden-size norm vectors of an MTP layer outside its block: DeepSeek MTP's enorm, hnorm
+    /// and the shared head's final norm (no last one with `no_head_norm`).
+    pub fn mtp_norms(&self) -> u64 {
+        3 - u64::from(self.no_head_norm)
+    }
+
     /// Parameters of one layer of the group, per class (its hidden-size norms included).
     pub fn layer_params(&self, hidden: u64) -> ParamCounts {
         let mut c = ParamCounts::new();
@@ -989,7 +1016,7 @@ impl LayerGroup {
         add(&mut c, TensorClass::Norm, self.norms() * hidden);
         if self.role == LayerRole::Mtp {
             // DeepSeek MTP: enorm, hnorm, the final norm of the shared head, and eh_proj (2h -> h).
-            add(&mut c, TensorClass::Norm, 3 * hidden);
+            add(&mut c, TensorClass::Norm, self.mtp_norms() * hidden);
             add(&mut c, TensorClass::MtpProj, 2 * hidden * hidden);
         }
         c
@@ -1030,9 +1057,20 @@ impl ModelSpec {
         self.groups.iter().filter(|g| g.role == LayerRole::Decoder)
     }
 
+    /// Elements of one token embedding.
+    pub(crate) fn word_width(&self) -> u64 {
+        u64::from(self.learned_embeddings.map_or(self.hidden, |e| e.word_dim))
+    }
+
+    /// Parameters in each of the two bias-free projections around the decoder.
+    pub(crate) fn embedding_proj(&self) -> u64 {
+        let (word, h) = (self.word_width(), u64::from(self.hidden));
+        if word == h { 0 } else { word * h }
+    }
+
     /// Elements of one output row. Count bias like the other linear layers.
     pub(crate) fn head_width(&self) -> u64 {
-        u64::from(self.hidden) + u64::from(self.lm_head_bias)
+        self.word_width() + u64::from(self.lm_head_bias)
     }
 
     /// Parameters per class over the main model. O(groups).
@@ -1040,7 +1078,21 @@ impl ModelSpec {
         let h = u64::from(self.hidden);
         let v = u64::from(self.vocab);
         let mut c = ParamCounts::new();
-        add(&mut c, TensorClass::Embedding, v * h);
+        add(&mut c, TensorClass::Embedding, v * self.word_width());
+        if let Some(e) = self.learned_embeddings {
+            add(
+                &mut c,
+                TensorClass::PositionEmbedding,
+                u64::from(e.position_rows) * h,
+            );
+            if self.embedding_proj() != 0 {
+                add(
+                    &mut c,
+                    TensorClass::EmbeddingProj,
+                    2 * self.embedding_proj(),
+                );
+            }
+        }
         if !self.tied_embeddings {
             add(&mut c, TensorClass::LmHead, v * self.head_width());
         }
@@ -1059,7 +1111,8 @@ impl ModelSpec {
         let h = u64::from(self.hidden);
         let by_class = self.params_by_class();
         let extras = self.v4_extras.as_ref();
-        let mut active = u64::from(self.vocab) * self.head_width(); // LM head (tied or not)
+        // The head is active even when tied. The two embedding tables are lookups.
+        let mut active = u64::from(self.vocab) * self.head_width() + 2 * self.embedding_proj();
         let mut kv = 0;
         let (mut ssm, mut conv) = (0, 0);
         let mut layers = 0;

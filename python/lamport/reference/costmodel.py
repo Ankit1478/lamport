@@ -616,7 +616,7 @@ class CostModel:
         wb = fmt_bytes(plan.weight_format)
         out: dict[str, dict[str, float]] = {}
         for t in layer.tensors:
-            if t.shard == "expert" or t.cls == "hash_table":
+            if t.shard == "expert" or t.cls in ("hash_table", "position_embedding"):
                 continue
             b = t.params * t.count * shard_factor(t, layer, plan.tp) * wb
             for tier, f in self._fractions(plan, t.cls, layer.index).items():
@@ -882,6 +882,26 @@ class CostModel:
             flops *= _expected_padded_row_ratio(moe_tokens, pop, moe.experts, moe.top_k, block_m)
         return float(flops)
 
+    def _mixed_extra(self, layer: Layer, plan: Plan, state: State) -> float:
+        """Extra work per visible prior key in the decode part of a mixed call."""
+        if (
+            state.prefill_tokens <= 1
+            or state.spec_k
+            or not layer.kv_heads
+            or not layer.kv_elements_per_token
+            or not self._uses_profile(state)
+        ):
+            return 0.0
+        head_dim = layer.kv_elements_per_token / (2 * layer.kv_heads)
+        tile_rows = 192.0 if head_dim <= 96 else 128.0 if head_dim <= 256 else 1.0
+        if self.calib.prefill_profile == "vllm_marlin":
+            # FA3 groups the rank's queries for the same KV head.
+            local_q = layer.attn_flops_decode / (4 * head_dim * plan.tp)
+            local_kv = max(1.0, layer.kv_heads / plan.tp)
+            per_kv = max(1.0, local_q / local_kv)
+            tile_rows = max(1.0, tile_rows / per_kv)
+        return (min(tile_rows, state.prefill_tokens) - 1) * layer.attn_flops_decode
+
     def _compute_time(self, layer: Layer, plan: Plan, state: State, load: RankLoad) -> float:
         """§3: active-parameter GEMMs plus attention, per kind and efficiency."""
         ctx, t_dev, t_ep = load
@@ -908,7 +928,7 @@ class CostModel:
         mm_params = sum(
             t.params * shard_factor(t, layer, plan.tp)
             for t in layer.tensors
-            if t.shard != "expert" and t.cls not in ("norm", "hash_table")
+            if t.shard != "expert" and t.cls not in ("norm", "hash_table", "position_embedding")
         )
         expert_flops = self._expert_flops(layer, plan, state, t_dev, t_ep)
         n_decode = len(ctx) * (1 + state.spec_k)
@@ -919,6 +939,8 @@ class CostModel:
             + float(np.sum(index_q)) * layer.index_flops
         ) * (1 + state.spec_k)
         if prefill:
+            previous = max(0.0, read_tokens(layer, ctx) - n_decode)
+            attn += previous * self._mixed_extra(layer, plan, state)
             n, c0 = prefill, state.prefill_context
             attn += prefill_pairs(layer, n, c0) * layer.attn_flops_prefill
             attn += index_prefill_queries(layer, n, c0) * layer.index_flops
@@ -1025,7 +1047,10 @@ class CostModel:
             return 0.0, 0.0
         stream = self.model.hidden * fmt_bytes(plan.act_format) * state.prefill_tokens
         time = stream / self.activation_bw
-        return (2.0 * time if self.model.embedding_norm else 0.0), 4.0 * time
+        return (
+            2.0 * time if self.model.embedding_norm else 0.0,
+            4.0 * time if self.model.outer_norm_vectors else 0.0,
+        )
 
     def _ffn_streams(self, layer: Layer) -> tuple[int, int]:
         """Width of the dense/shared path and number of activation input/output streams.
@@ -1155,7 +1180,7 @@ class CostModel:
         ranks = self._rank_contexts(state, plan)
         kvb, sb = fmt_bytes(plan.kv_format), fmt_bytes(plan.states_format)
         vocab_bytes = fmt_bytes(vocab_format or plan.weight_format)
-        emb = self.model.vocab * self.model.hidden * vocab_bytes / plan.tp
+        emb = self.model.vocab * self.model.word_width * vocab_bytes / plan.tp
         head = self.model.vocab * self.model.head_width * vocab_bytes / plan.tp
         worst = {t: 0.0 for t in mv.tier_order}
         last = len(layers_by_stage) - 1
@@ -1216,7 +1241,7 @@ class CostModel:
         alpha, beta = self.mv.level_for(plan.tp)
         width = fmt_bytes(plan.act_format)
         inputs = len(state.contexts) + state.prefill_tokens
-        reduce = _allreduce(inputs * self.model.hidden * width, plan.tp, alpha, beta)
+        reduce = _allreduce(inputs * self.model.word_width * width, plan.tp, alpha, beta)
         logits = rows * self.model.vocab * width
         return reduce + (plan.tp - 1) * alpha + (1 - 1 / plan.tp) * logits / beta
 

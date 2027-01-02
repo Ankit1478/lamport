@@ -12,6 +12,9 @@ without network access. Each directory name is the model name used by Lamport.
 | `granite-3.1-8b-instruct` | `ibm-granite/granite-3.1-8b-instruct` | `4009206d5fc95d2e65a7b7633e159d6e97e25d35` | 16,341,696,512 |
 | `smollm3-3b` | `HuggingFaceTB/SmolLM3-3B` (tied embeddings, 36 full-attention layers including nine NoPE layers) | `fcdab600285a1a9288ed2b08a38e2499bb9cca79` | 6,150,197,248 |
 | `gpt-j-6b` | [`EleutherAI/gpt-j-6b`](https://huggingface.co/EleutherAI/gpt-j-6b/blob/47e169305d2e8376be1d31e765533382721b2cc1/config.json) | `47e169305d2e8376be1d31e765533382721b2cc1` | [12,101,765,568](#gpt-j-6b) (FP16 parameter bytes) |
+| `opt-350m` | [`facebook/opt-350m`](https://huggingface.co/facebook/opt-350m/blob/08ab08cc4b72ff5593870b5d527cf4230323703c/config.json) | `08ab08cc4b72ff5593870b5d527cf4230323703c` | [662,392,832](#opt) (FP16 tensor bytes) |
+| `opt-13b` | [`facebook/opt-13b`](https://huggingface.co/facebook/opt-13b/blob/e515202d1e7750da62d245fbccb2723b9c1790f5/config.json) | `e515202d1e7750da62d245fbccb2723b9c1790f5` | [25,706,946,560](https://huggingface.co/facebook/opt-13b/blob/e515202d1e7750da62d245fbccb2723b9c1790f5/pytorch_model.bin.index.json) |
+| `opt-30b` | [`facebook/opt-30b`](https://huggingface.co/facebook/opt-30b/blob/ceea0a90ac0f6fae7c2c34bcb40477438c152546/config.json) | `ceea0a90ac0f6fae7c2c34bcb40477438c152546` | [59,949,080,576](https://huggingface.co/facebook/opt-30b/blob/ceea0a90ac0f6fae7c2c34bcb40477438c152546/pytorch_model.bin.index.json) |
 | `bloom-560m` | [`bigscience/bloom-560m`](https://huggingface.co/bigscience/bloom-560m/blob/ac2ae5fab2ce3f9f40dc79b5ca9f637430d24971/config.json) | `ac2ae5fab2ce3f9f40dc79b5ca9f637430d24971` | single FP16 file, 559,214,592 elements |
 | `bloom-7b1` | [`bigscience/bloom-7b1`](https://huggingface.co/bigscience/bloom-7b1/blob/6232703e399354503377bf59dfbb8397fd569e4a/config.json) | `6232703e399354503377bf59dfbb8397fd569e4a` | 14,138,032,128 |
 | `bloom-176b` | [`bigscience/bloom`](https://huggingface.co/bigscience/bloom/blob/7f10a99ce7c08f03c7719a586cb2cbda1433ac05/config.json) | `7f10a99ce7c08f03c7719a586cb2cbda1433ac05` | 352,494,542,848 |
@@ -28,6 +31,14 @@ without network access. Each directory name is the model name used by Lamport.
 | `deepseek-v3` | `deepseek-ai/DeepSeek-V3` | `e815299b0bcbac849fa540c768ef21845365c9eb` | 1,369,062,772,000 |
 | `llama-3.1-405b` | `NousResearch/Hermes-3-Llama-3.1-405B` (fine-tune with Llama-3.1-405B's architecture; Meta's repository is gated) | `b9fe8ede1f5075f171b2c0a235e20ae4aba33767` | 811,706,777,600 |
 | `mistral-7b-v0.1` | `mistralai/Mistral-7B-v0.1` (4,096-token sliding window on every layer) | `27d67f1b5f57dc0953326b2601d68371d40ea8da` | 14,483,464,192 |
+| `ministral-3-14b` | `mistralai/Ministral-3-14B-Instruct-2512` (`mistral3` with a `ministral3` text decoder and a Pixtral vision tower; FP8; 32 query / 8 KV heads of 128, untied head) | `d5c22c88d8d86ab6a1eb7a0a804720a111810dee` | 15,726,582,880 (FP8 + BF16) |
+| `ministral-3-3b` | `mistralai/Ministral-3-3B-Instruct-2512` (as the 14B; tied embeddings, flagged only in `text_config`) | `d07744a1b69c36ce86636d90ac03c7ca710d40d4` | — (one `model.safetensors`, no index; 3,849,090,412 elements in its header) |
+| `devstral-2-123b` | `mistralai/Devstral-2-123B-Instruct-2512` (flat `ministral3`, no vision; FP8; 96 query / 8 KV heads of 128, untied head) | `9e1ea36ef022e0eeee598f0edbd27a54b8e09334` | 128,249,391,520 (FP8 + BF16) |
+| `phi-4` | `microsoft/phi-4` (`phi3`; dense GQA, 40 query / 10 KV heads, no sliding window, untied head) | `2db69c1c3e91a05d2c64a3185acfbaf36f744e25` | 29,319,014,400 |
+| `phi-4-mini-instruct` | `microsoft/Phi-4-mini-instruct` (`phi3`; 24 query / 8 KV heads, tied embeddings, 262,144-token sliding window on every layer, `partial_rotary_factor` 0.75) | `cfbefacb99257ffa30c83adab238a50856ac3083` | 7,672,043,520 |
+| `phi-3-mini-4k-instruct` | `microsoft/Phi-3-mini-4k-instruct` (`phi3`; multi-head attention, 2,047-token sliding window on every layer, untied head) | `f39ac1d28e925b323eae81227eaba4464caced4e` | 7,642,159,104 |
+| `phi-3-medium-4k-instruct` | `microsoft/Phi-3-medium-4k-instruct` (`phi3`; 40 query / 10 KV heads, 2,047-token sliding window on every layer, untied head) | `48d87cd5e0523b430d77e93becd3655cd6897230` | 27,920,476,160 |
+| `phi-3.5-mini-instruct` | `microsoft/Phi-3.5-mini-instruct` (`phi3`; Phi-3-mini-4k's shapes with a 262,144-token sliding window and longrope scaling for 131,072 context, untied head) | `2fe192450127e6a83f7441aef6e3ca586c338b77` | 7,642,159,104 |
 | `gpt-oss-20b` | `openai/gpt-oss-20b` (`gpt_oss`; MXFP4 experts, BF16 elsewhere; 128-token windows on alternate layers) | `6cee5e81ee83917806bbde320786a8fb61efebee` | 13,761,264,768 |
 | `gpt-oss-120b` | `openai/gpt-oss-120b` (as above, 128 experts) | `b5c939de8f754692c1647ca79fbf85e8c1e70f8a` | 65,248,815,744 |
 | `deepseek-v3.2` | `deepseek-ai/DeepSeek-V3.2` (`deepseek_v32`; DeepSeek Sparse Attention: V3 plus a lightning indexer) | `a7e62ac04ecb2c0a54d736dc46601c5606cf10a6` | 1,370,793,842,752 |
@@ -60,6 +71,7 @@ without network access. Each directory name is the model name used by Lamport.
 | `deepseek-v4-pro` | `deepseek-ai/DeepSeek-V4-Pro` (`deepseek_v4`; 1.6T params, hidden 7168, 61 layers: first two layers HCA, then alternating CSA / HCA, last layer window-only; 128 query heads in 16 output groups, 384 routed + 1 shared expert, 6 per token, 1 MTP layer) | `b5968e9190ef611bbf34a7229255be88a0e937c1` | 864,704,792,696 bytes (index `total_size`; see `tests/models.rs`) |
 | `minimax-m2` | `MiniMaxAI/MiniMax-M2` (`minimax_m2`; 62 MoE layers of 256 routed experts, top 8, no shared expert; 48 query and 8 KV heads of 128 on a 3,072 hidden size) | `2a6104622dd83ee7e424e7d218736021a56745bd` | 228,689,764,864 (elements; see MiniMax-M2) |
 | `minimax-m2.5` | `MiniMaxAI/MiniMax-M2.5` (`minimax_m2`; MiniMax-M2's shapes with new weights) | `36f171c15db66576b4b40a4011eb77fe9ac770c2` | 228,689,764,864 (elements; see MiniMax-M2) |
+| `ernie-4.5-21b-a3b` | `baidu/ERNIE-4.5-21B-A3B-PT` (`ernie4_5_moe`; 28 layers: 1 dense + 27 MoE with 64 routed experts top-6 and a shared expert two wide, tied embeddings, 1 dense MTP layer) | `87db95487941cb39592ee0abca3b9155a6d19c5c` | 43,906,162,432 |
 
 For Qwen3-0.6B-Base the [single file](https://huggingface.co/Qwen/Qwen3-0.6B-Base/blob/da87bfb608c14b7cf20ba1ce41287e8de496c0cd/model.safetensors)
 holds 310 BF16 tensors. Their byte ranges sum to 1,192,135,096 file bytes less the 8-byte
@@ -67,9 +79,32 @@ length and 35,248-byte header. For sharded checkpoints, `total_size` comes from
 each revision's `model.safetensors.index.json`. The tests in
 `crates/lamport-core/tests/models.rs` check the specs against it exactly. The Llama 4 checkpoints also hold the vision encoder and projector (871,932,416 elements, summed from the safetensors headers), which Lamport does not model; the tests add them to the language model's count. The multimodal Gemma 3 checkpoints hold a SigLIP vision tower (416,866,032 elements) and a projector (`1152 × hidden + 1152`: 2,950,272 for 4B, 6,194,304 for 27B). These are modelled (`vision_params`, #8): with them the checkpoints match exactly, plans count their memory on the first stage, and workloads with `images_per_request` pay for encoding. Llama 4's vision encoder is not yet modelled, so its plans don't reserve its 1.74 GB (BF16) or count image encoding. The multimodal Qwen3.5 checkpoints also hold a dynamic-resolution ViT and 2×2 spatial merger (333,514,240 elements for 4B, 460,730,096 for 27B, 446,571,248 for 35B-A3B, and 456,010,480 for 397B-A17B, summed from the safetensors headers) and store each Gated DeltaNet layer's `A_log` and `norm.weight` in FP32 (Qwen3.6 stores them in BF16, with the same vision elements as the matching Qwen3.5); the tests account for both and match every checkpoint's `total_size` to the byte, while Qwen3.5's dynamic-resolution vision encoder (~0.67–0.92 GB BF16) is not yet modelled.
 
+The Phi-3 family (`phi3`: Phi-3, Phi-4 and Phi-4-mini) is a dense GQA decoder whose Q/K/V and
+gate/up projections are fused along their output dimension (`qkv_proj`, `gate_up_proj`), with no
+attention or MLP biases, a SwiGLU MLP and two RMSNorms per layer, so it counts exactly as the
+unfused dense GQA shape. A positive `sliding_window` windows every layer (Phi-4-mini's 262,144
+exceeds any context it is served at, but the span is still recorded); Phi-4 has none.
+`partial_rotary_factor` (0.75 on Phi-4-mini) only says how much of each head RoPE rotates, so it
+changes neither the parameter count nor the KV cache. The Phi-3-mini and Phi-4-mini configs name
+remote code in `auto_map`; Lamport never executes it — the config is read as data, and only the
+standard Phi-3 classes (and Phi-4-mini's tokenizer) are accepted there, anything else is refused.
+Five pinned checkpoints match exactly (Phi-4, Phi-4-mini, Phi-3-mini-4k, Phi-3-medium-4k and
+Phi-3.5-mini; the last shares Phi-3-mini-4k's shapes and byte count, differing in window and
+rope scaling). Two published-latency checks (`tests/python/test_phi3.py`) report their gaps
+rather than fitting them. The torchao serving tutorial's vLLM latency for unquantized
+Phi-4-mini on H100 (input 256, output 256) is 1.64 s at batch 1 and 3.1 s at batch 128;
+Lamport's uncalibrated single-device BF16 estimates are 0.766 s (-53.3%) and 2.052 s (-33.8%),
+and with the shipped public H100 vLLM calibration (fitted on other models, no Phi point in its
+corpus) 1.028 s (-37.3%) and 2.487 s (-19.8%). Microsoft's ONNX Runtime FP16 table for
+Phi-3-mini-4k on one A100 80 GB (batch 1/4/16, prompts 16–2,048, first 256 tokens) is
+underestimated by 43–59% uncalibrated at every point. Neither source states every version
+detail, so these are scale checks, not accuracy claims.
+
 Gemma 4's full-attention layers (`attention_k_eq_v`) ship no value projection: the key is reused as the value. vLLM loads the key weights into both halves of its fused QKV projection and caches K and V separately (`vllm/model_executor/models/gemma4.py`), so Lamport costs those layers as ordinary GQA, counting the duplicated projection (110,100,480 elements for 31B, 14,417,920 for 26B-A4B, 15,728,640 for 12B) and both halves of the cache. The checkpoints also store one `layer_scalar` per layer. With those two terms the language model matches the safetensors headers to the element; the vision tower and multimodal embedders (575,743,536 elements for 31B, 572,794,416 for 26B-A4B, 52,379,904 for 12B) are not modelled.
 
 The GLM-4 MoE checkpoints (`glm4_moe` and `glm4_moe_lite`) report element counts in `model.safetensors.index.json` `total_size` (matching the Hugging Face safetensors totals: all tensors BF16 except each MoE and MTP layer's router `e_score_correction_bias` in FP32). As in DeepSeek-V3, the MTP layer stores its own copies of `embed_tokens` and `shared_head.head` (`2 × vocab × hidden`) that serving engines share with the main model; adding those to `total_params + mtp_params` matches every checkpoint to 0 elements.
+
+ERNIE 4.5's index `total_size` counts real bytes: 21,948,655,808 elements, all BF16 except each MoE layer's router (`gate.weight` and `moe_statics.e_score_correction_bias`, 4,425,408 elements) in FP32. The head is tied, so no `lm_head` is stored. `total_params` (21,825,437,888) plus `mtp_params` (123,217,920) is the element count. The MTP module has a dense MLP and two norms of its own (`mtp_emb_norm`, `mtp_hidden_norm`) and, unlike DeepSeek's and GLM's, no shared-head norm.
 
 Kimi Linear's index `total_size` counts real bytes: every tensor is BF16 except each KDA layer's `A_log` (32 values) and `dt_bias` (4,096 values), stored in FP32 (82,560 elements over 20 layers, 165,120 extra bytes). Its `total_parameters` (49,122,681,728) counts stored elements; 2 × that plus the FP32 extra bytes equals `total_size` to the byte. The 7 MLA full-attention layers cache the latent and rope key (512 + 64 elements per token), so the hybrid stores 7/27 of an all-MLA model's KV.
 
@@ -93,7 +128,7 @@ CSA's indexer keys one `index_head_dim`-wide entry per `ratio` tokens on ratio-4
 DeepSeek-V4 also has a published-latency check (`tests/python/test_model.py::test_deepseek_v4_published_latency_trust_check`). It is not an accuracy claim: the test asserts feasibility for every candidate and checks the selected point only, and seven of the 10 published points it lists are outside 20%. The check passes on 1 of 10 (the selected InferenceX SGLang B200 DeepSeek-V4-Pro point at conc 1, public calibration error -19.37%; uncalibrated -80.32%); conc 16 (-16.82%) and conc 32 (-13.83%) stay inside the 20% bound without passing the check. At high concurrency the public calibration is off by -61.21% (Flash, 4 GPUs, conc 1024), -30.90% (Flash, 4 GPUs, conc 4096), +25.54% and +78.63% (Pro, 8 GPUs, conc 1024 and 4096); the uncalibrated datasheet model is 43.60% to 81.68% below the published TPOT except Pro 8 GPUs conc 4096 at +25.04%. Reproduce them by stepping `lamport._core.CostModel` from `DSV4_PUBLISHED_LATENCY` in `tests/python/test_model.py` as that test does (`ctx = 8192 + 1024/2`, `prefill_tokens = 0`, uncalibrated and public calibrations); the per-point errors are listed in the PR body.
 
 The config files are model metadata only (no weights). The models themselves are under their own
-licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7, a modified MIT licence for MiniMax-M2 and M2.5).
+licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7, a modified MIT licence for MiniMax-M2 and M2.5, MIT for Phi-3/Phi-4, Apache-2.0 for ERNIE 4.5).
 
 ## GPT-J 6B
 
@@ -154,6 +189,59 @@ state represents the input as a contiguous prefill, so it charges excess
 attention pairs across prompts. The small A100 batch-64 gap can therefore
 mask offsetting errors. The step lacks detailed engine launch and sampling
 costs. No overlap discount is assumed between the two parallel branches.
+
+## OPT
+
+[Transformers v4.56.2](https://github.com/huggingface/transformers/blob/v4.56.2/src/transformers/models/opt/modeling_opt.py)
+uses full multi-head attention, an ungated two-layer MLP and two affine LayerNorms
+per block. With hidden size `H`, feed-forward width `F` and projection biases
+enabled, a block has `4H² + 2HF + 9H + F` parameters. Each layer caches `2H`
+elements per token. The vocabulary matrix is tied by default.
+
+OPT-350M stores 50,272 token vectors of width 512. Its position table has
+2,050 rows of width 1,024, including two reserved rows. It projects from 512
+to 1,024 and back with separate bias-free matrices. The post-norm decoder
+has no extra final norm. OPT-13B and OPT-30B use full-width token vectors,
+no such projections and an affine final norm. See [the sharding rules](../docs/design/cost-model.md#14-interpretations-fixed-by-the-reference-implementation-v01).
+
+The three configs above are unchanged. For the two sharded checkpoints,
+divide the linked index's `metadata.total_size` by two for FP16. For
+[OPT-350M](https://huggingface.co/facebook/opt-350m/tree/08ab08cc4b72ff5593870b5d527cf4230323703c),
+the 388 uncompressed `archive/data/` entries sum to 662,392,832 bytes,
+or **331,196,416 parameters**. ZIP metadata and alignment padding are excluded.
+The optional online check verifies the configs and indices and reads the final
+64 KiB of the single-file archive to check the complete multiset of storage
+sizes. It never deserializes the checkpoint.
+
+```sh
+python -m experiments.opt.checkpoint
+uv run pytest -q -s tests/python/test_opt.py
+```
+
+### FP16 context latency
+
+[Xiao et al., SmoothQuant, Table 10](https://proceedings.mlr.press/v202/xiao23c/xiao23c.pdf#page=9)
+reports the PyTorch FP16 baseline for a batch of four on one A100 80 GB.
+The [context-stage protocol](https://proceedings.mlr.press/v202/xiao23c/xiao23c.pdf#page=7)
+times one forward pass for all hidden states. Each row below is milliseconds
+per batch. All four FP16 cases are shown.
+
+| Model | Tokens per prompt | Published ms | Estimated ms | Estimate / published − 1 |
+|---|---:|---:|---:|---:|
+| OPT-13B | 256 | 152.6 | 113.390 | −25.69% |
+| OPT-13B | 512 | 296.3 | 230.417 | −22.24% |
+| OPT-30B | 256 | 343.0 | 263.995 | −23.03% |
+| OPT-30B | 512 | 659.9 | 534.605 | −18.99% |
+
+Use one device from the stock [A100 SXM machine](../machines/a100x8-nvlink.yaml),
+TP = PP = DP = 1, FP16 weights, compute, activations and KV, with no calibration.
+The SXM variant and default efficiencies are assumptions. The test calls
+`sampled_step` once with `4 × length` prefill tokens, four output rows and no
+prior context. This approximates the paper's timing boundary. Lamport charges
+attention over one packed chunk and includes the four sampled logits. It
+does not simulate PyTorch's kernel dispatch or materialization of intermediate
+tensors. These are planner estimates, with a systematic underestimate on this
+comparison. No efficiency was fitted to the measurements.
 
 ## BLOOM
 
@@ -399,6 +487,50 @@ curl -fsSL https://raw.githubusercontent.com/varad-more/inference-engine-benchma
 python experiments/smollm3/check.py /tmp/smollm3-a10g.json
 ```
 
+## Ministral 3 and Devstral 2
+
+Their text decoder is Mistral's: GQA and a SwiGLU MLP with no biases, two RMSNorms per layer and
+one final norm. Lamport plans it as `mistral`, so a positive `sliding_window` windows every layer
+(these checkpoints have `null`). YaRN rope scaling adds no parameters and no KV. Inside
+`mistral3`, only `ministral3` text decoders are accepted; older Mistral Small (`mistral`) was not
+checked against a checkpoint and is refused.
+
+The text decoder's elements match each checkpoint's safetensors headers exactly:
+
+| Model | F8_E4M3 (attention, MLP) | BF16 (embedding, head, norms) | Vision tower + projector (BF16) | Scale scalars (BF16) |
+|---|---:|---:|---:|---:|
+| `ministral-3-14b` | 12,163,481,600 | 1,342,592,000 | 403,305,472 + 35,652,608 | 560 |
+| `ministral-3-3b` | 3,026,190,336 | 402,816,000 | 403,305,472 + 16,778,240 | 364 |
+| `devstral-2-123b` | 121,802,588,160 | 3,223,400,448 | none | 1,232 |
+
+The FP8 quantization scales (14 scalars a layer) are stored beside the weights and are not
+parameters. The Pixtral vision tower and projector are not modelled, so plans don't reserve their
+memory (about 0.88 GB in BF16 on the 14B) or count image encoding. Both Ministral 3 model cards
+state Apache-2.0. Devstral 2 123B is under a
+[modified MIT licence](https://huggingface.co/mistralai/Devstral-2-123B-Instruct-2512/blob/9e1ea36ef022e0eeee598f0edbd27a54b8e09334/LICENSE)
+that grants no rights to companies with more than $20 million of monthly global revenue.
+
+The [SGLang Cookbook](https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/docs/cookbook/autoregressive/Mistral/Ministral-3.mdx)
+reports three median TPOTs for the 14B on one MI300X at TP 1 (SGLang 0.5.7, random prompts). They
+are compared with the shipped `mi300x8-xgmi.sglang` calibration, fitted on other models, and with
+no calibration. Nothing is fitted to these points. Each is a pure decode step (the figures are
+medians, see [`public-calibration.md`](../docs/design/public-calibration.md)), assuming the
+checkpoint's FP8 weights, BF16 KV, and effective concurrency equal to max concurrency (the runs
+measured 13.72 at 16 and 93.04 at 100), at the run's mean prompt length plus half its mean output.
+
+| Concurrency | Mean input / output | Published ms | Calibrated ms | Estimate / published − 1 | Uncalibrated ms | Estimate / published − 1 |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | 610 / 422 | 6.64 | 16.69 | +151.4% | 3.18 | −52.2% |
+| 16 | 496 / 510 | 10.10 | 17.94 | +77.6% | 3.60 | −64.4% |
+| 100 | 500 / 505 | 34.73 | 24.99 | −28.1% | 5.97 | −82.8% |
+
+The median absolute error is **77.6% calibrated** and **64.4% uncalibrated**: this is a miss, not
+an accuracy claim. The test has no accuracy bound; it asserts only that all three points are
+modelled. The Cookbook's
+[Devstral 2 page](https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/docs/cookbook/autoregressive/Mistral/Devstral-2.mdx)
+names no GPU model, so its numbers are not used. Reproduce with
+`uv run pytest -q -s tests/python/test_model.py -k ministral3_published`.
+
 ## OLMo 2
 
 AI2's OLMo 2 (`model_type: "olmo2"`) uses dense GQA with untied embeddings,
@@ -480,3 +612,43 @@ The step leaves out prefill work that shares the engine at high concurrency; we 
 separated how much of the gap that is.
 
 Reproduce offline with `python -m pytest -q -s tests/python/test_model.py -k minimax_m2_published`.
+
+## ERNIE 4.5
+
+[Baidu's configuration](https://huggingface.co/baidu/ERNIE-4.5-21B-A3B-PT/blob/87db95487941cb39592ee0abca3b9155a6d19c5c/config.json)
+is unchanged (Apache-2.0). The layer rule and shapes follow Transformers 5.0.0
+([`modeling_ernie4_5_moe.py`](https://github.com/huggingface/transformers/blob/v5.0.0/src/transformers/models/ernie4_5_moe/modeling_ernie4_5_moe.py),
+`Ernie4_5_MoeDecoderLayer`; its config class reads `moe_layer_end_index: -1` as the last layer).
+
+The [SGLang Cookbook](https://github.com/sgl-project/sglang/blob/695903161e9d89a3117805ab9fc4756ff45adf4a/docs/cookbook/autoregressive/Baidu/Ernie4.5.mdx)
+reports nine median TPOTs on one MI300X at TP 1 (SGLang 0.5.7, random prompts). They are compared
+with the shipped `mi300x8-xgmi.sglang` calibration, which was fitted on other models, and with no
+calibration. Nothing is fitted to these points, and they are not in the calibration corpus. The
+figures are medians, so by the rule in [`public-calibration.md`](../docs/design/public-calibration.md)
+each is predicted as a pure decode step with no prefill. Assume BF16 weights and KV, MTP off,
+effective concurrency equal to max concurrency (the runs measured less: 14.1, 14.4 and 14.4 at 16;
+57 and 59 at 64; 90 at 100), and every request at the run's mean prompt length plus half its mean
+output (the random dataset's means are well below the nominal lengths).
+
+| Input / output | Concurrency | Published ms | Calibrated ms | Estimate / published − 1 | Uncalibrated ms | Estimate / published − 1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1000 / 1000 | 1 | 4.09 | 12.65 | +209.2% | 1.94 | −52.7% |
+| 1000 / 1000 | 16 | 12.16 | 31.37 | +158.0% | 7.51 | −38.2% |
+| 1000 / 1000 | 100 | 24.62 | 39.50 | +60.5% | 10.21 | −58.5% |
+| 1000 / 8000 | 1 | 4.13 | 12.72 | +208.0% | 1.96 | −52.6% |
+| 1000 / 8000 | 16 | 12.09 | 32.39 | +167.9% | 7.81 | −35.4% |
+| 1000 / 8000 | 64 | 19.15 | 42.46 | +121.7% | 10.95 | −42.8% |
+| 8000 / 1000 | 1 | 4.22 | 12.78 | +202.8% | 1.97 | −53.2% |
+| 8000 / 1000 | 16 | 14.24 | 33.28 | +133.7% | 8.07 | −43.3% |
+| 8000 / 1000 | 64 | 28.31 | 46.49 | +64.2% | 12.14 | −57.1% |
+
+The median absolute error is **158.0% calibrated** and **52.6% uncalibrated**: this is a miss, not
+an accuracy claim. Every calibrated estimate is too slow and every uncalibrated one too fast. The
+calibration's fixed per-step offset (`c0_s`, 8.17 ms) equals about 95% of the calibrated excess at
+concurrency 1, but only 40–43% at 16 and 35–55% at 64 and 100. The likely cause, not a proven one,
+is that the fit describes a different setup: its memory bandwidth is 1.56 TB/s against the data
+sheet's 5.3 TB/s, and 15 of the 19 fit points committed here are 8-GPU runs (the other 4 are on
+one GPU), while ERNIE ran on one GPU. The fit used 34 points; the InferenceMAX ones are not in the
+repository, so their GPU counts are not checked here. The test has no accuracy bound, since one
+chosen after seeing these errors would be arbitrary; it asserts only that all nine points are
+modelled. Reproduce with `uv run pytest -q -s tests/python/test_model.py -k ernie45_published`.

@@ -39,6 +39,8 @@ struct LayerInputs<'a> {
 pub(super) fn class_name(c: TensorClass) -> &'static str {
     match c {
         TensorClass::Embedding => "embedding",
+        TensorClass::PositionEmbedding => "position_embedding",
+        TensorClass::EmbeddingProj => "embedding_proj",
         TensorClass::LmHead => "lm_head",
         TensorClass::AttnQkv => "attn_qkv",
         TensorClass::AttnOut => "attn_out",
@@ -761,7 +763,12 @@ impl<'a> CostModel<'a> {
         let wb = fmt_bytes(plan.weight_format);
         let mut dense = IndexedAccum::default();
         for t in &layer.tensors {
-            if t.shard == Shard::Expert || t.class == TensorClass::HashTable {
+            if t.shard == Shard::Expert
+                || matches!(
+                    t.class,
+                    TensorClass::HashTable | TensorClass::PositionEmbedding
+                )
+            {
                 continue;
             }
             #[allow(clippy::cast_precision_loss)]
@@ -885,6 +892,23 @@ impl<'a> CostModel<'a> {
         Ok(expected_max_normal(&mu, &var))
     }
 
+    /// Dense bytes read and stored on one rank. Use the same terms for
+    /// placement and search: learned positions take space but are a lookup.
+    #[allow(clippy::cast_precision_loss)]
+    fn dense_weight_bytes(layer: &Layer, plan: &Plan) -> (f64, f64) {
+        let (mut read, mut stored) = (0.0, 0.0);
+        for t in layer.tensors.iter().filter(|t| t.shard != Shard::Expert) {
+            let bytes = (t.params * t.count) as f64
+                * layer.shard_factor(t, plan.tp)
+                * fmt_bytes(plan.weight_format);
+            stored += bytes;
+            if t.class != TensorClass::PositionEmbedding {
+                read += bytes;
+            }
+        }
+        (read, stored)
+    }
+
     pub(super) fn layer_terms_with_load_cached(
         &self,
         layer: &Layer,
@@ -893,17 +917,7 @@ impl<'a> CostModel<'a> {
         load: &StepLoad,
         cache: Option<UniformMemo<'_>>,
     ) -> Result<LayerTerms, CostError> {
-        #[allow(clippy::cast_precision_loss)]
-        let dense: f64 = layer
-            .tensors
-            .iter()
-            .filter(|t| t.shard != Shard::Expert)
-            .map(|t| {
-                (t.params * t.count) as f64
-                    * layer.shard_factor(t, plan.tp)
-                    * fmt_bytes(plan.weight_format)
-            })
-            .sum();
+        let (dense, stored) = Self::dense_weight_bytes(layer, plan);
         let kv_read = Self::kv_read_bytes_with_load(layer, load, state, plan);
         let kv_stored = f64::from(plan.groups_in_flight)
             * Self::stored_bytes_with_load(layer, load, state, plan);
@@ -932,7 +946,7 @@ impl<'a> CostModel<'a> {
         let lora_stored = Self::lora_stored_bytes(layer, plan);
         Ok(LayerTerms {
             read: [dense + lora_read, e_read, kv_read],
-            stored: [dense + lora_stored, e_stored, kv_stored],
+            stored: [stored + lora_stored, e_stored, kv_stored],
             t_comp,
             t_const,
         })
@@ -1208,6 +1222,40 @@ impl<'a> CostModel<'a> {
             && self.compute_format(plan).unscaled() == NumFormat::Fp4
     }
 
+    /// Routed-expert FLOPs on the busiest rank for one step: per routed token and expert
+    /// element, 2 FLOPs, over the EP rank's tokens (with expert parallelism) or the TP share of
+    /// all tokens, padded to Marlin's row blocks when the plan says so. Zero for a dense layer.
+    fn expert_flops(
+        &self,
+        layer: &Layer,
+        plan: &Plan,
+        state: &State,
+        load: &StepLoad,
+    ) -> Result<f64, CostError> {
+        let Some(moe) = layer.moe else {
+            return Ok(0.0);
+        };
+        let (mut flops, moe_tokens) = if Self::ep_size(plan) > 1 {
+            let busiest = Self::busiest_load(layer, plan, state)?;
+            (
+                2.0 * load.ep_tokens * busiest * self.expert_elements(moe, plan),
+                load.ep_tokens,
+            )
+        } else {
+            (
+                2.0 * load.tokens * f64::from(moe.top_k) * self.expert_elements(moe, plan)
+                    / f64::from(plan.tp),
+                load.tokens,
+            )
+        };
+        if let Some(ExpertRowPadding::Marlin) = plan.expert_row_padding {
+            let pop = Self::validate_popularity(layer, state)?;
+            let block_m = marlin_block_m(moe_tokens, moe.top_k, moe.experts);
+            flops *= expected_padded_row_ratio(moe_tokens, pop, moe.experts, moe.top_k, block_m);
+        }
+        Ok(flops)
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn compute_time(
         &self,
@@ -1239,29 +1287,14 @@ impl<'a> CostModel<'a> {
             .iter()
             .filter(|t| {
                 t.shard != Shard::Expert
-                    && !matches!(t.class, TensorClass::Norm | TensorClass::HashTable)
+                    && !matches!(
+                        t.class,
+                        TensorClass::Norm | TensorClass::HashTable | TensorClass::PositionEmbedding
+                    )
             })
             .map(|t| t.params as f64 * layer.shard_factor(t, plan.tp))
             .sum();
-        let mut expert_flops = 0.0;
-        if let Some(moe) = layer.moe {
-            let moe_tokens = if Self::ep_size(plan) > 1 {
-                let busiest = Self::busiest_load(layer, plan, state)?;
-                expert_flops = 2.0 * load.ep_tokens * busiest * self.expert_elements(moe, plan);
-                load.ep_tokens
-            } else {
-                expert_flops =
-                    2.0 * load.tokens * f64::from(moe.top_k) * self.expert_elements(moe, plan)
-                        / f64::from(plan.tp);
-                load.tokens
-            };
-            if let Some(ExpertRowPadding::Marlin) = plan.expert_row_padding {
-                let pop = Self::validate_popularity(layer, state)?;
-                let block_m = marlin_block_m(moe_tokens, moe.top_k, moe.experts);
-                expert_flops *=
-                    expected_padded_row_ratio(moe_tokens, pop, moe.experts, moe.top_k, block_m);
-            }
-        }
+        let expert_flops = self.expert_flops(layer, plan, state, load)?;
         let per = f64::from(1 + state.spec_k);
         let n_decode = load.slow_len() as f64 * per;
         let prefill = if load.prefill {
@@ -1297,6 +1330,9 @@ impl<'a> CostModel<'a> {
             + index_decode * layer.index_flops as f64)
             * per;
         if prefill > 0 {
+            if let Some(cost) = self.activation_cost(state) {
+                attn += (eff_sum - n_decode).max(0.0) * cost.mixed_extra(layer, state, plan.tp);
+            }
             let (n, c0) = (prefill as f64, state.prefill_context as f64);
             attn += layer.prefill_pairs(n, c0) * layer.attn_flops_prefill as f64
                 + index_prefill_queries(n, c0, layer) * layer.index_flops as f64;
@@ -1546,7 +1582,7 @@ impl<'a> CostModel<'a> {
     fn vocab_bytes(&self, plan: &Plan, format: NumFormat) -> (f64, f64) {
         let bytes =
             |width| (self.model.vocab * width) as f64 * fmt_bytes(format) / f64::from(plan.tp);
-        (bytes(self.model.hidden), bytes(self.model.head_width))
+        (bytes(self.model.word_width), bytes(self.model.head_width))
     }
 
     fn draft_vocab_bytes(&self, plan: &Plan) -> f64 {
@@ -1571,7 +1607,7 @@ impl<'a> CostModel<'a> {
         let (alpha, beta) = self.mv.level_for(plan.tp)?;
         let ab = fmt_bytes(plan.act_format);
         #[allow(clippy::cast_precision_loss)]
-        let (h, v) = (self.model.hidden as f64, self.model.vocab as f64);
+        let (h, v) = (self.model.word_width as f64, self.model.vocab as f64);
         let mut t = 0.0;
         if self.model.holds_embedding {
             t += allreduce(tokens * h * ab, plan.tp, alpha, beta);
@@ -1696,16 +1732,7 @@ impl<'a> CostModel<'a> {
         state: &State,
         load: &StepLoad,
     ) -> Result<LayerTerms, CostError> {
-        let dense: f64 = layer
-            .tensors
-            .iter()
-            .filter(|t| t.shard != Shard::Expert)
-            .map(|t| {
-                (t.params * t.count) as f64
-                    * layer.shard_factor(t, plan.tp)
-                    * fmt_bytes(plan.weight_format)
-            })
-            .sum();
+        let (dense, stored) = Self::dense_weight_bytes(layer, plan);
         let kv_read = Self::kv_read_bytes_with_load(layer, load, state, plan);
         let kv_stored = f64::from(plan.groups_in_flight)
             * Self::stored_bytes_with_load(layer, load, state, plan);
@@ -1732,7 +1759,7 @@ impl<'a> CostModel<'a> {
         let lora_stored = Self::lora_stored_bytes(layer, plan);
         Ok(LayerTerms {
             read: [dense + lora_read, e_read, kv_read],
-            stored: [dense + lora_stored, e_stored, kv_stored],
+            stored: [stored + lora_stored, e_stored, kv_stored],
             t_comp,
             t_const,
         })
@@ -2471,6 +2498,7 @@ mod tests {
             draft: None,
             vocab: 1,
             hidden: 1,
+            word_width: 1,
             head_width: 1,
             tied: true,
             outer_norms: 0,

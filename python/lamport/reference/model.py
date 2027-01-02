@@ -27,22 +27,32 @@ QWEN3_HYBRID = ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
 KIMI_LINEAR = "kimi_linear"
 """Kimi Linear: a 3:1 hybrid of KDA linear attention and NoPE MLA full attention."""
 
-TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", *GEMMA)
+ERNIE = "ernie4_5_moe"
+"""ERNIE 4.5 MoE: GQA, dense layers outside the MoE layer range, shared experts, a router bias,
+and dense MTP layers without a shared-head norm."""
 
-OUTER_NORM_VECTORS = {"bloom": 4, "gptj": 2}
-"""Affine final norm on GPT-J, plus an affine embedding norm on BLOOM."""
+TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", ERNIE, *GEMMA)
 
 NEMOTRON_H = "nemotron_h"
 """Mamba-2 / GQA / relu² MLP hybrid: one mixer per layer behind one norm, as
 ``hybrid_override_pattern`` spells it (``M`` Mamba-2, ``*`` attention, ``-`` MLP)."""
 
 
-def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
-    """Resolve BLOOM and GPT-J spellings locally, without modifying the input."""
-    gptj = c["model_type"] == "gptj"
-    arch = "GPTJForCausalLM" if gptj else "BloomForCausalLM"
-    if c.get("architectures") is not None and c["architectures"] != [arch]:
-        raise ValueError(f"architectures: expected {arch}")
+def outer_norm_vectors(c: dict[str, Any], mt: str) -> int:
+    """Final norm vectors, plus BLOOM's affine embedding norm."""
+    if mt == "opt":
+        return (
+            2
+            if c.get("do_layer_norm_before", True) and not c.get("_remove_final_layer_norm")
+            else 0
+        )
+    return {"bloom": 4, "gptj": 2}.get(mt, 1)
+
+
+def _mha_shapes(c: dict[str, Any], arch: str) -> tuple[dict[str, Any], int]:
+    """Resolve aliases and the ungated intermediate width for this decoder only."""
+    mt = c["model_type"]
+    gptj, opt = mt == "gptj", mt == "opt"
 
     def dim(key: str, alias: str | None = None) -> int:
         short = c.get(alias) if alias else None
@@ -55,19 +65,47 @@ def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
 
     out = dict(
         c,
-        hidden_size=dim("hidden_size", "n_embd" if gptj else "n_embed"),
-        num_attention_heads=dim("num_attention_heads", "n_head"),
-        num_hidden_layers=dim("num_hidden_layers", "n_layer"),
+        hidden_size=dim("hidden_size", {"gptj": "n_embd", "bloom": "n_embed"}.get(mt)),
+        num_attention_heads=dim("num_attention_heads", None if opt else "n_head"),
+        num_hidden_layers=dim("num_hidden_layers", None if opt else "n_layer"),
         vocab_size=dim("vocab_size"),
     )
     h, heads = out["hidden_size"], out["num_attention_heads"]
-    width = dim("intermediate_size", "n_inner") if gptj and c.get("n_inner") is not None else 4 * h
+    if opt:
+        width = dim("ffn_dim")
+        if dim("max_position_embeddings") + 2 >= 2**32:
+            raise ValueError("max_position_embeddings: position table offset overflows")
+        out["word_embed_proj_dim"] = (
+            h if c.get("word_embed_proj_dim") is None else dim("word_embed_proj_dim")
+        )
+        for key in ("enable_bias", "do_layer_norm_before", "_remove_final_layer_norm"):
+            if c.get(key) is None:
+                out.pop(key, None)
+            elif type(c[key]) is not bool:
+                raise ValueError(f"{key}: expected a boolean")
+    elif gptj and c.get("n_inner") is not None:
+        width = dim("intermediate_size", "n_inner")
+    else:
+        width = 4 * h
     if h % heads or width >= 2**32:
         raise ValueError(f"invalid {arch} head or MLP width")
     if gptj and c.get("rotary_dim") is not None:
         rotary = dim("rotary_dim")
         if rotary % 2 or rotary > h // heads:
             raise ValueError("rotary_dim must be even and fit in one head")
+    return out, width
+
+
+def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
+    """Resolve family-specific dense MHA dimensions without modifying the input."""
+    mt = c["model_type"]
+    gptj, opt = mt == "gptj", mt == "opt"
+    arch = {"gptj": "GPTJForCausalLM", "opt": "OPTForCausalLM", "bloom": "BloomForCausalLM"}[mt]
+    if c.get("architectures") is not None and c["architectures"] != [arch]:
+        raise ValueError(f"architectures: expected {arch}")
+
+    out, width = _mha_shapes(c, arch)
+    h, heads = out["hidden_size"], out["num_attention_heads"]
     for key in (
         "text_config",
         "vision_config",
@@ -91,13 +129,21 @@ def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
     for key, size in dimensions.items():
         if c.get(key) is not None and (type(c[key]) is not int or c[key] != size):
             raise ValueError(f"{key}: expected {size} for {arch}")
+    bias = not opt or out.get("enable_bias", True)
     flags = dict(
-        mlp_bias=True,
-        attention_bias=not gptj,
-        qkv_bias=not gptj,
+        mlp_bias=bias,
+        attention_bias=bias and not gptj,
+        qkv_bias=bias and not gptj,
         use_qk_norm=False,
         use_sliding_window=False,
     )
+    if opt:
+        flags.update(
+            layer_norm_elementwise_affine=True,
+            lm_head_bias=False,
+            rotary=False,
+            attn_output_gate=False,
+        )
     if gptj:
         flags.update(
             tie_word_embeddings=False, lm_head_bias=True, rotary=True, attn_output_gate=False
@@ -111,8 +157,8 @@ def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
     return dict(
         out,
         intermediate_size=width,
-        mlp_bias=True,
-        attention_bias=not gptj,
+        mlp_bias=bias,
+        attention_bias=bias and not gptj,
         tie_word_embeddings=not gptj if tied is None else tied,
     )
 
@@ -174,20 +220,131 @@ def _check_minimax_m2(c: dict[str, Any]) -> None:
             raise ValueError(f"{key}: not modelled for MiniMax-M2")
 
 
+_PHI3_AUTO_MAP = {
+    "AutoConfig": "configuration_phi3.Phi3Config",
+    "AutoModel": "modeling_phi3.Phi3Model",
+    "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM",
+    "AutoTokenizer": "Xenova/gpt-4o",
+}
+
+
+def _phi3_config(c: dict[str, Any]) -> dict[str, Any]:
+    """Phi-3 / Phi-4 (`phi3`): dense GQA with fused, unbiased QKV and gate/up projections and a
+    SwiGLU MLP, so the generic dense arithmetic below already counts it. A positive
+    ``sliding_window`` windows every layer (``layers.spans``); ``partial_rotary_factor`` only
+    says how much of each head RoPE rotates and changes neither parameters nor KV.
+
+    The pinned Phi-3/Phi-4-mini configs name remote code in ``auto_map``. It is never executed:
+    the config is read as data, and an entry is accepted only when it names the standard Phi-3
+    classes (or Phi-4-mini's tokenizer). Any other remote code is refused."""
+    if c.get("architectures") is not None and c["architectures"] != ["Phi3ForCausalLM"]:
+        raise ValueError("architectures: expected Phi3ForCausalLM")
+    auto_map = c.get("auto_map")
+    if auto_map is not None and (
+        not isinstance(auto_map, dict)
+        or any(_PHI3_AUTO_MAP.get(k) != v for k, v in auto_map.items())
+    ):
+        raise ValueError(
+            "auto_map: remote code is not executed; only the standard Phi-3 classes are modelled"
+        )
+    for key in ("attention_bias", "mlp_bias", "lm_head_bias"):
+        if c.get(key) is not None and c[key] is not False:
+            raise ValueError(f"{key}: expected False for the Phi-3 decoder")
+    if c.get("hidden_act") is not None and c["hidden_act"] != "silu":
+        raise ValueError("hidden_act: expected silu (the SwiGLU MLP this adapter models)")
+    factor = c.get("partial_rotary_factor")
+    if factor is not None and (
+        isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0 < factor <= 1
+    ):
+        raise ValueError("partial_rotary_factor: expected a number in (0, 1]")
+    if c.get("full_attn_mod") is not None and c["full_attn_mod"] != 1:
+        raise ValueError("full_attn_mod: only 1 is modelled (every layer windowed alike)")
+    for key in (
+        "text_config",
+        "vision_config",
+        "num_experts",
+        "num_local_experts",
+        "n_routed_experts",
+        "moe_intermediate_size",
+        "mtp_num_hidden_layers",
+        "num_nextn_predict_layers",
+    ):
+        if c.get(key) is not None:
+            raise ValueError(f"{key}: unsupported for the Phi-3 decoder")
+    return dict(c, attention_bias=False, mlp_bias=False)
+
+
+def _check_ernie(c: dict[str, Any]) -> None:
+    """Refuse what the ERNIE 4.5 MoE formulas don't cover: lists, a vision tower, biased
+    projections, and out-of-range MoE fields. ERNIE-4.5-VL is another ``model_type``."""
+    sizes = ("moe_num_experts", "moe_intermediate_size", "moe_k")
+    layer_range = ("moe_layer_start_index", "moe_layer_end_index", "moe_layer_interval")
+    for key in (*sizes, "moe_num_shared_experts", *layer_range):
+        if isinstance(c.get(key), list):
+            raise ValueError(f"{key}: a list is not modelled")
+    if c.get("use_bias"):
+        raise ValueError("use_bias: biased projections are not modelled")
+    if c.get("vision_config") is not None:
+        raise ValueError("vision_config: a vision tower is not modelled")
+    for key in sizes:
+        if (c.get(key) or 0) < 1:
+            raise ValueError(f"{key}: missing or not positive")
+    if c["moe_k"] > c["moe_num_experts"]:
+        raise ValueError("moe_k: more than moe_num_experts")
+    if c.get("moe_num_shared_experts") is None:
+        raise ValueError("moe_num_shared_experts: missing")
+    # null means absent, as in the Rust adapter.
+    lows = (0, 0, -1, 1)
+    for key, low in zip(("moe_num_shared_experts", *layer_range), lows, strict=True):
+        value = c.get(key)
+        if value is not None and not low <= value < 2**32:
+            raise ValueError(f"{key}: out of range")
+    if c["moe_num_shared_experts"] * c["moe_intermediate_size"] >= 2**32:
+        raise ValueError("moe_num_shared_experts: shared expert width overflows u32")
+
+
+def _ministral3_config(c: dict[str, Any]) -> dict[str, Any]:
+    """Ministral 3 and Devstral 2: Mistral's GQA decoder without biases, so it is returned as
+    ``mistral``. ``mistral3`` wraps it in ``text_config``, whose tie flag comes before the outer
+    one; untied when neither has it."""
+    t = c.get("text_config") if c["model_type"] == "mistral3" else c
+    if not isinstance(t, dict):
+        raise ValueError("text_config: missing")
+    if t.get("model_type") != "ministral3":
+        raise ValueError(
+            f"text_config.model_type: expected 'ministral3', got {t.get('model_type')!r}"
+        )
+    for key in ("attention_bias", "mlp_bias"):
+        if t.get(key):
+            raise ValueError(f"{key}: expected False for the Ministral 3 decoder")
+    tied = t.get("tie_word_embeddings")
+    if tied is None:
+        tied = c.get("tie_word_embeddings")
+    return dict(t, model_type="mistral", tie_word_embeddings=bool(tied))
+
+
 def dense_intermediate(c: dict[str, Any], mt: str) -> int:
     """One MLP branch. Original QWenMLP splits the configured width between w1 and w2."""
     width: int = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
     return width // 2 if mt == "qwen" else width
 
 
-def text_config(c: dict[str, Any]) -> dict[str, Any]:
+def text_config(c: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912
     """Extract the language config and normalise family-specific dimensions."""
-    if c.get("model_type") in ("bloom", "gptj"):
+    if c.get("model_type") in ("bloom", "gptj", "opt"):
         return _legacy_mha_config(c)
     if c.get("model_type") == "qwen":
         return _qwen_config(c)
     if c.get("model_type") == "minimax_m2":
         _check_minimax_m2(c)
+    if c.get("model_type") == "phi3":
+        return _phi3_config(c)
+    if c.get("model_type") == ERNIE:
+        _check_ernie(c)
+    if c.get("model_type") == "ernie4_5_moe_vl":
+        raise ValueError("unsupported model_type ernie4_5_moe_vl (ERNIE-4.5-VL isn't modelled)")
+    if c.get("model_type") in ("mistral3", "ministral3"):
+        return _ministral3_config(c)
     if c.get("model_type") == "qwen2_moe":
         # Both the inventory and the summary must include the gated shared path.
         width = c.get("shared_expert_intermediate_size")
@@ -408,6 +565,10 @@ def gqa_bias(c: dict[str, Any], mt: str) -> tuple[bool, bool]:
         return True, False
     if mt == "qwen2_moe":
         return c.get("qkv_bias") is not False, False
+    if mt == "phi3":  # fused QKV and output projections, both unbiased
+        return False, False
+    if mt == ERNIE:  # its only bias switch is use_bias, refused when set
+        return False, False
     bias = bool(c.get("attention_bias", False))
     return mt == "qwen2" or bias, bias and mt not in ("qwen2", "glm4_moe")
 
@@ -490,6 +651,15 @@ def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:  # noqa: PLR0911
     if mt in ("qwen2_moe", "qwen3_moe", "qwen3_next", "qwen3_5_moe_text"):
         step = c.get("decoder_sparse_step") or 1
         return i not in (c.get("mlp_only_layers") or []) and (i + 1) % step == 0
+    if mt == ERNIE:  # Transformers' Ernie4_5_MoeDecoderLayer
+        n = c["num_hidden_layers"]
+        start, end, step = (
+            default if c.get(key) is None else c[key]
+            for key, default in (("moe_layer_start_index", 1), ("moe_layer_end_index", -1),
+                                 ("moe_layer_interval", 1))
+        )  # fmt: skip
+        end = n - 1 if end == -1 else end
+        return bool(start <= i <= end and (i + 1) % step == 0)
     if mt == KIMI_LINEAR:
         first_dense = c.get("first_k_dense_replace") or 0
         return i >= first_dense and i % (c.get("moe_layer_freq") or 1) == 0
@@ -499,13 +669,13 @@ def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:  # noqa: PLR0911
     return False
 
 
-def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
+def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:  # noqa: PLR0912
     """(params per layer by class, active matmul params per token) for one layer."""
     h = c["hidden_size"]
     p: Counter[str] = Counter()
     if not moe:
         i = dense_intermediate(c, mt)
-        mats = 2 if mt in (NEMOTRON_H, "bloom", "gptj") else 3  # relu² and GELU have no gate
+        mats = 2 if mt in (NEMOTRON_H, "bloom", "gptj", "opt") else 3
         p["mlp"] += mats * h * i
         if c.get("mlp_bias"):
             p["mlp"] += (mats - 1) * i + h
@@ -523,6 +693,9 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
         shared = c.get("shared_expert_intermediate_size") or 0
     elif mt == "gemma4_text":  # the dense MLP runs on every token beside the experts
         e, ie, shared = c["num_experts"], c["moe_intermediate_size"], c["intermediate_size"]
+    elif mt == ERNIE:
+        e, ie = c["moe_num_experts"], c["moe_intermediate_size"]
+        shared = c["moe_num_shared_experts"] * ie
     elif mt == NEMOTRON_H:  # shared experts have their own width
         e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
         n_shared = c.get("n_shared_experts") or 0
@@ -532,6 +705,8 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
         shared = (c.get("n_shared_experts") or 0) * ie
     if mt == KIMI_LINEAR:
         k = c["num_experts_per_token"]
+    elif mt == ERNIE:
+        k = c["moe_k"]
     else:
         k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
     if mt == "gemma4_text":  # router input and per-expert scales, three branch norms
@@ -544,7 +719,7 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
     # Nemotron-H keeps its router bias as a buffer, not a parameter: not counted.
     router_bias = mt != NEMOTRON_H and (
         c.get("topk_method") == "noaux_tc"
-        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite")
+        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", ERNIE)
         or mt == KIMI_LINEAR
     )
     p["router"] += h * e + (e if router_bias else 0) + shared_gate
@@ -641,12 +816,17 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
     mt = MODEL_TYPE_ALIASES.get(c["model_type"], c["model_type"])
     h, v, n = c["hidden_size"], c["vocab_size"], c["num_hidden_layers"]
     tied = c.get("tie_word_embeddings", mt in TIED_BY_DEFAULT)
-    outer = OUTER_NORM_VECTORS.get(mt, 1)
-    total: Counter[str] = Counter({"embedding": v * h, "norm": outer * h})
-    head = v * (h + int(mt == "gptj"))
+    outer = outer_norm_vectors(c, mt)
+    word = c["word_embed_proj_dim"] if mt == "opt" else h
+    total: Counter[str] = Counter({"embedding": v * word, "norm": outer * h})
+    if mt == "opt":
+        total["position_embedding"] = (c["max_position_embeddings"] + 2) * h
+        if word != h:
+            total["embedding_proj"] = 2 * word * h
+    head = v * (word + int(mt == "gptj"))
     if not tied:
         total["lm_head"] += head
-    active, kv, ssm, conv = head, 0, 0, 0
+    active, kv, ssm, conv = head + total["embedding_proj"], 0, 0, 0
     if mt == V4:
         return _v4_summary(c, total, active)
     pattern = nemotron_h_pattern(c) if mt == NEMOTRON_H else None
@@ -669,18 +849,20 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
         linear = is_linear(c, mt, i)
         ap, kvl, amm = _attention(layer_config(c, mt, i), mt, linear)
         fp, fa = _ffn(c, mt, _is_moe(c, mt, i))
-        total += ap + fp + Counter({"norm": (4 if mt in (*GEMMA, "bloom") else 2) * h})
+        total += ap + fp + Counter({"norm": (4 if mt in (*GEMMA, "bloom", "opt") else 2) * h})
         active += amm + fa
         kv += kvl
         if linear:
             s, cv = kda_state(c) if mt == KIMI_LINEAR else gdn_state(c)
             ssm, conv = ssm + s, conv + cv
     mtp = 0
-    mtp_moe = mt != "qwen3_5_text"
+    mtp_moe = mt not in ("qwen3_5_text", ERNIE)
+    # Two block norms, enorm, hnorm and (not on ERNIE) the shared head's final norm.
+    mtp_norms = 4 if mt == ERNIE else 5
     for _ in range(mtp_layers(c, mt)):
         ap, _, _ = _attention(c, mt)
         fp, _ = _ffn(c, mt, mtp_moe)
-        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+        mtp += sum(ap.values()) + sum(fp.values()) + mtp_norms * h + 2 * h * h
     v = vision(raw)
     return {
         "total_params": sum(total.values()),

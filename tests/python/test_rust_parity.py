@@ -17,12 +17,14 @@ from lamport.reference.costmodel import CostModel, Plan, State
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = [
     "llama-3.1-8b", "llama-3.1-70b", "qwen3-30b-a3b", "deepseek-v3", "mistral-7b-v0.1",
+    "ministral-3-14b", "ministral-3-3b", "devstral-2-123b",
     "gpt-oss-20b", "deepseek-v3.2", "llama-4-scout", "qwen3-next-80b-a3b", "qwen3.5-27b",
     "qwen3.5-35b-a3b", "gemma-2-9b", "gemma-3-4b", "gemma-4-31b", "gemma-4-26b-a4b",
     "nemotron-nano-9b-v2", "glm-4.5", "glm-4.5-air", "glm-4.7-flash",
     "nemotron-3-nano-30b-a3b", "kimi-linear-48b-a3b-instruct",
     "nemotron-3-nano-30b-a3b", "deepseek-v4-flash", "deepseek-v4-pro",
     "olmo-2-0425-1b-instruct", "olmo-2-0325-32b-instruct", "minimax-m2", "minimax-m2.5",
+    "phi-3-mini-4k-instruct", "phi-4-mini-instruct",
 ]  # fmt: skip
 MACHINES = sorted(p.stem for p in (ROOT / "machines").glob("*.yaml"))
 N_CASES = 150
@@ -554,3 +556,29 @@ def test_sampled_step_parity(
     _close(got["cycle"], expected.cycle, "sampled cycle")
     _close(got["capacity_used"], expected.capacity_used, "vocabulary tables")
     assert got["layers"] == json.loads(cm.step(plan.to_json(), st))["layers"]
+
+
+@pytest.mark.parametrize("spec_k", [0, 1])
+def test_ernie45_parity(spec_k: int) -> None:
+    """ERNIE 4.5 MoE: a dense first layer, shared experts, EP, and the dense MTP drafter with no
+    shared-head norm."""
+    name = "ernie-4.5-21b-a3b"
+    cfg = json.loads((ROOT / "models" / name / "config.json").read_text(encoding="utf-8"))
+    ref_layers = layers.from_config(name, cfg)
+    assert [i for i, layer in enumerate(ref_layers.layers) if layer.moe] == list(range(1, 28))
+    assert len(ref_layers.mtp_layers) == 1 and ref_layers.mtp_layers[0].moe is None
+    for plan in ({"tp": 2}, {"tp": 2, "dp": 2, "expert_parallel": True}):
+        state: dict[str, Any] = {
+            "contexts": [1.0, 6144.0, 30720.0],
+            "prefill_tokens": 256,
+            "prefill_context": 512,
+        }
+        if spec_k:
+            state.update(spec_k=1, acceptance=[0.7])
+        case = {"model": name, "machine": "mi300x8-xgmi", "cfg": cfg, "plan": plan,
+                "hal": False, "state": state}  # fmt: skip
+        ref, rust = _reference(case), _rust(case)
+        assert isinstance(ref, dict) and isinstance(rust, dict), (ref, rust)
+        assert ref["feasible"] and rust["feasible"]
+        assert (ref["t_draft"] > 0) == bool(spec_k)
+        _close(rust, ref, f"ernie4_5_moe spec_k={spec_k} {plan}")

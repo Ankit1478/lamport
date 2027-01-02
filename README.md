@@ -10,7 +10,6 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)
 ![Rust](https://img.shields.io/badge/core-Rust-orange?style=flat-square)
-[![Hackathon](https://img.shields.io/badge/hackathon-%E2%82%B95%2C00%2C000%20in%20prizes-6a9a2c?style=flat-square)](HACKATHON.md)
 [![Discord](https://img.shields.io/badge/chat-Discord-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/d2A7356kfC)
 
 **[Documentation](https://zenedgex.in/lamport/docs/)** &nbsp;·&nbsp; [Install](#install) &nbsp;·&nbsp; [Quickstart](#quickstart) &nbsp;·&nbsp; [How it works](#how-it-works) &nbsp;·&nbsp; [Evidence](#evidence) &nbsp;·&nbsp; [Contribute](#contribute)
@@ -240,7 +239,7 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 **Hardware:** 8× H100, H200, B200, A100, MI300X, MI325X, MI355X · L40S, H100 PCIe · Gaudi 3 · TPU v6e · d-Matrix Corsair · SambaNova SN40L · Tenstorrent Blackhole · FuriosaAI RNGD · Rebellions Rebel100 · desktop cards: RTX 4060, 4060 Ti 16GB, 5060 Ti 16GB, 4090, Intel Arc Pro B60. `lamport detect` writes a file for any NVIDIA or AMD host. [All machines](https://zenedgex.in/lamport/docs/hardware/).
 
-**Models:** any Hugging Face config in the Llama, Mistral, [BLOOM](models/README.md#bloom), Qwen 2/3/3.5/Next, [original Qwen text decoders](models/README.md#first-generation-qwen), Mixtral, Gemma 2/3, gpt-oss, DeepSeek V2/V3 and Kimi-K2 families, including MoE, MLA, sliding-window and linear attention.
+**Models:** any Hugging Face config in the Llama, Mistral, Ministral 3, Devstral 2, [BLOOM](models/README.md#bloom), Phi-3/Phi-4, Qwen 2/3/3.5/Next, [original Qwen text decoders](models/README.md#first-generation-qwen), Mixtral, Gemma 2/3, gpt-oss, DeepSeek V2/V3 and Kimi-K2 families, including MoE, MLA, sliding-window and linear attention.
 
 ## For accelerator vendors
 
@@ -276,10 +275,9 @@ Predictions are uncalibrated by default; calibrations fitted to published result
 
 ## Contribute
 
-- 🏆 **[Hackathon](HACKATHON.md)**, 13 Dec 2026 – 10 Jan 2027, ₹5,00,000 in prizes: nine scored challenges, most need only a laptop. [Leaderboard](docs/hackathon/leaderboard.md).
 - 🔬 **Open research problems** ([`help wanted`](https://github.com/inferphysics/lamport/labels/help%20wanted)): goodput, chunked prefill, prefix caching, speculative decoding, mixed GPU fleets.
 - 🖥️ **Have a GPU?** Run `lamport bench ab` and send the result, good or bad.
-- 💬 **Questions, ideas, team-ups:** [Discord](https://discord.gg/d2A7356kfC) or [GitHub Discussions](https://github.com/inferphysics/lamport/discussions).
+- 💬 **Questions and ideas:** [Discord](https://discord.gg/d2A7356kfC) or [GitHub Discussions](https://github.com/inferphysics/lamport/discussions).
 
 Rules for each area: [CONTRIBUTING.md](CONTRIBUTING.md) · Changes: [CHANGELOG.md](CHANGELOG.md) · Security: [SECURITY.md](SECURITY.md)
 

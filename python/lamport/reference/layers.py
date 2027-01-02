@@ -23,11 +23,11 @@ from typing import Any, Literal
 import numpy as np
 
 from lamport.reference.model import (
+    ERNIE,
     GEMMA,
     KIMI_LINEAR,
     MODEL_TYPE_ALIASES,
     NEMOTRON_H,
-    OUTER_NORM_VECTORS,
     QWEN3_HYBRID,
     TIED_BY_DEFAULT,
     V4,
@@ -41,6 +41,7 @@ from lamport.reference.model import (
     mamba2_state,
     mtp_layers,
     nemotron_h_pattern,
+    outer_norm_vectors,
     text_config,
     v4_compressed,
     v4_indexer,
@@ -382,16 +383,22 @@ class ModelLayers:
     embedding_norm: bool = False
     lm_head_bias: bool = False
     outer_norm_vectors: int = 1
+    word_dim: int | None = None
+
+    @property
+    def word_width(self) -> int:
+        """Width of a token vector before the optional input projection."""
+        return self.hidden if self.word_dim is None else self.word_dim
 
     @property
     def head_width(self) -> int:
         """Elements per output row, including any bias."""
-        return self.hidden + int(self.lm_head_bias)
+        return self.word_width + int(self.lm_head_bias)
 
     @property
     def vocab_params(self) -> int:
         """Combined head and embedding storage, respecting tied matrices."""
-        return self.vocab * (self.head_width + (0 if self.tied else self.hidden))
+        return self.vocab * (self.head_width + (0 if self.tied else self.word_width))
 
 
 def _attention(
@@ -547,7 +554,7 @@ def _ffn(  # noqa: PLR0912
     h = c["hidden_size"]
     if not moe:
         i = dense_intermediate(c, mt)
-        mats = 2 if mt in (NEMOTRON_H, "bloom", "gptj") else 3  # relu² and GELU have no gate
+        mats = 2 if mt in (NEMOTRON_H, "bloom", "gptj", "opt") else 3
         p = mats * h * i + (((mats - 1) * i + h) if c.get("mlp_bias") else 0)
         return [Tensor("mlp", p, "intermediate")], None
     if mt == KIMI_LINEAR:
@@ -563,6 +570,9 @@ def _ffn(  # noqa: PLR0912
         shared = c.get("shared_expert_intermediate_size") or 0
     elif mt == "gemma4_text":  # the dense MLP runs on every token beside the experts
         e, ie, shared = c["num_experts"], c["moe_intermediate_size"], c["intermediate_size"]
+    elif mt == ERNIE:
+        e, ie = c["moe_num_experts"], c["moe_intermediate_size"]
+        shared = c["moe_num_shared_experts"] * ie
     elif mt == NEMOTRON_H:  # shared experts have their own width
         e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
         n_shared = c.get("n_shared_experts") or 0
@@ -580,7 +590,7 @@ def _ffn(  # noqa: PLR0912
         t.append(Tensor("hash_table", c["vocab_size"] * c["num_experts_per_tok"], "replicate"))
     elif mt != NEMOTRON_H and (
         c.get("topk_method") == "noaux_tc"
-        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", KIMI_LINEAR)
+        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", ERNIE, KIMI_LINEAR)
     ):
         # Per-expert score bias: a vector, not a matmul (counted with norms for compute).
         t.append(Tensor("norm", e, "replicate"))
@@ -592,6 +602,8 @@ def _ffn(  # noqa: PLR0912
         t.append(Tensor("shared_expert", mats * h * shared, "intermediate"))
     if mt == KIMI_LINEAR:
         k = c["num_experts_per_token"]
+    elif mt == ERNIE:
+        k = c["moe_k"]
     else:
         k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
     return t, Moe(e, k, per, mats * h * shared, ie, hash_routed)
@@ -633,7 +645,7 @@ def _uses_rope(c: dict[str, Any]) -> list[bool]:
 def _windowed(c: dict[str, Any], mt: str) -> list[bool]:
     """Which layers are windowed by ``sliding_window`` when the config has no ``layer_types``."""
     n = c["num_hidden_layers"]
-    if mt in ("mistral", "mixtral"):
+    if mt in ("mistral", "mixtral", "phi3"):
         return [bool(c.get("sliding_window"))] * n
     if mt in ("qwen2", "qwen3", "qwen3_moe") and c.get("use_sliding_window"):
         first = c.get("max_window_layers") or 0
@@ -651,7 +663,8 @@ def _windowed(c: dict[str, Any], mt: str) -> list[bool]:
 
 def spans(c: dict[str, Any], mt: str) -> list[tuple[int | None, int | None]]:
     """Each decoder layer's (sliding window, chunk), by the rule HF's own model code applies:
-    ``layer_types`` when present; else Mistral/Mixtral window every layer by ``sliding_window``,
+    ``layer_types`` when present; else Mistral/Mixtral/Phi-3 window every layer by
+    ``sliding_window``,
     Qwen2/Qwen3 window layers ``>= max_window_layers`` only with ``use_sliding_window``, Gemma 2
     windows the even layers and Gemma 3 all but every ``sliding_window_pattern``-th, and Llama 4
     chunks its RoPE layers by ``attention_chunk_size`` when that is set. SmolLM3 windows its
@@ -706,9 +719,21 @@ def _layer(
         return _v4_layer(c, i, mtp, window=window)
     at, kv, kvh, dec, pre = _attention(layer_config(c, mt, i) if not mtp else c, mt, linear)
     ft, m = _ffn(c, mt, moe, i)
-    extra = [Tensor("norm", (4 if mt in (*GEMMA, "bloom") else 2) * h, "replicate")]
+    extra = [Tensor("norm", (4 if mt in (*GEMMA, "bloom", "opt") else 2) * h, "replicate")]
+    if mt == "opt":
+        if i == 0:
+            rows = c["max_position_embeddings"] + 2
+            extra.append(Tensor("position_embedding", rows * h, "replicate"))
+        word = c["word_embed_proj_dim"]
+        if word != h:
+            # Both projections are present even in a one-layer decoder.
+            for boundary in (0, c["num_hidden_layers"] - 1):
+                if i == boundary:
+                    extra.append(Tensor("embedding_proj", h * word, "replicate"))
     if mtp:
-        extra += [Tensor("norm", 3 * h, "replicate"), Tensor("mtp_proj", 2 * h * h, "replicate")]
+        head_norms = 2 if mt == ERNIE else 3  # enorm, hnorm, and the shared head's final norm
+        extra += [Tensor("norm", head_norms * h, "replicate"),
+                  Tensor("mtp_proj", 2 * h * h, "replicate")]  # fmt: skip
     ix = _indexer(c)
     if ix is None:
         if not linear:
@@ -800,7 +825,7 @@ def lora_targets(
         out += [(h, gq * d, "col"), (h, nkv * d, "kv"), (h, nkv * d, "kv"), (nh * d, h, "row")]
     if mlp and not moe:
         i = dense_intermediate(c, mt)
-        if mt not in ("bloom", "gptj"):
+        if mt not in ("bloom", "gptj", "opt"):
             out.append((h, i, "col"))  # gate
         out += [(h, i, "col"), (i, h, "row")]
     return tuple(out)
@@ -853,7 +878,7 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
         )
         for i in range(n)
     )  # fmt: skip
-    mtp_moe = mt != "qwen3_5_text"
+    mtp_moe = mt not in ("qwen3_5_text", ERNIE)
     mtp = tuple(_layer(c, mt, n + j, mtp_moe, True) for j in range(mtp_layers(c, mt)))
     units = {
         u
@@ -869,7 +894,8 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
         tied=c.get("tie_word_embeddings", mt in TIED_BY_DEFAULT),
         embedding_norm=mt == "bloom",
         lm_head_bias=mt == "gptj",
-        outer_norm_vectors=OUTER_NORM_VECTORS.get(mt, 1),
+        outer_norm_vectors=outer_norm_vectors(c, mt),
+        word_dim=c["word_embed_proj_dim"] if mt == "opt" else None,
         layers=layers,
         mtp_layers=mtp,
         vision=v,

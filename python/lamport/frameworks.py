@@ -51,11 +51,12 @@ _EXPERT_LAYOUT = {
     "deepseek_v2": ("out_in", False), "deepseek_v3": ("out_in", False),
     "deepseek_v32": ("out_in", False), "kimi_k2": ("out_in", False),
     "glm4_moe": ("out_in", False), "glm4_moe_lite": ("out_in", False),
-    "gpt_oss": ("in_out", True), "llama4": ("in_out", False),
+    "gpt_oss": ("in_out", True), "llama4": ("in_out", False), "ernie4_5_moe": ("out_in", False),
 }  # fmt: skip
 _SUPPORTED = (
-    "llama", "mistral", "granite", "qwen2", "qwen3", "smollm3", "gemma2", "gemma3_text", "gemma3",
-    *_EXPERT_LAYOUT, "llama4_text",
+    "llama", "mistral", "mistral3", "ministral3", "granite", "phi3", "qwen2", "qwen3", "smollm3",
+    "gemma2", "gemma3_text", "gemma3",
+    *_EXPERT_LAYOUT, "llama4_text", "opt",
 )  # fmt: skip
 
 
@@ -90,6 +91,10 @@ class _Ctx:
             self.notes.append(text)
 
     @property
+    def decoder(self) -> str:
+        return "model.decoder" if self.mt == "opt" else "model"
+
+    @property
     def ep_axis(self) -> Axis:
         return ("dp", "tp") if self.dp > 1 else "tp"
 
@@ -107,7 +112,7 @@ def _linear(
 
 
 def _attention(att: Mapping[str, Any], c: _Ctx, layers: tuple[int, int]) -> list[Param]:
-    a = "model.layers.{i}.self_attn"
+    a = f"{c.decoder}.layers.{{i}}.self_attn"
     kind = att["kind"]
     if kind == "mla":
         q = (
@@ -133,10 +138,20 @@ def _attention(att: Mapping[str, Any], c: _Ctx, layers: tuple[int, int]) -> list
         c.note(f"k_proj/v_proj are replicated over tp: {kv} KV heads don't divide tp={c.tp} "
                "(vLLM and SGLang replicate KV heads the same way)")  # fmt: skip
     bias = bool(att.get("qkv_bias"))
+    if c.mt == "phi3":
+        # Phi-3 fuses Q/K/V into one qkv_proj whose rows are the Q block then the smaller K
+        # and V blocks; one contiguous tp split would hand ranks uneven mixes of the three,
+        # so it is listed replicated (engines split each block) and o_proj shards as usual.
+        c.note("self_attn.qkv_proj is replicated: its Q, K and V row blocks are concatenated, "
+               "so one contiguous split would separate them unevenly (engines split each "
+               "block); split the tensor in three to shard it")  # fmt: skip
+        out = _linear(f"{a}.qkv_proj", _ATTN, "replicate", layers=layers)
+        return out + _linear(f"{a}.o_proj", _OUT, "rowwise", layers=layers)
     out = _linear(f"{a}.q_proj", _ATTN, "colwise", bias=bias, layers=layers)
     out += _linear(f"{a}.k_proj", _ATTN, kv_style, bias=bias, layers=layers)
     out += _linear(f"{a}.v_proj", _ATTN, kv_style, bias=bias, layers=layers)
-    out += _linear(f"{a}.o_proj", _OUT, "rowwise", bias=bool(att.get("out_bias")), layers=layers)
+    proj = "out_proj" if c.mt == "opt" else "o_proj"
+    out += _linear(f"{a}.{proj}", _OUT, "rowwise", bias=bool(att.get("out_bias")), layers=layers)
     if att.get("sinks"):
         out.append(Param(f"{a}.sinks", ("tp",), "norm", layers))
         if c.torch:
@@ -152,6 +167,14 @@ def _check_div(n: int, tp: int, what: str, c: _Ctx) -> None:
 
 def _dense(c: _Ctx, layers: tuple[int, int], prefix: str) -> list[Param]:
     m = f"model.layers.{{i}}.{prefix}"
+    if c.mt == "phi3":
+        # As qkv_proj: gate and up are concatenated halves of gate_up_proj.
+        c.note("mlp.gate_up_proj is replicated: its gate and up halves are concatenated, so "
+               "one contiguous split would separate them (engines split each half); split "
+               "the tensor in two to shard it")  # fmt: skip
+        return _linear(f"{m}.gate_up_proj", _MLP, "replicate", layers=layers) + _linear(
+            f"{m}.down_proj", _MLP, "rowwise", layers=layers
+        )
     return (
         _linear(f"{m}.gate_proj", _MLP, "colwise", layers=layers)
         + _linear(f"{m}.up_proj", _MLP, "colwise", layers=layers)
@@ -224,12 +247,27 @@ def _params(spec: Mapping[str, Any], c: _Ctx) -> list[Param]:
         ffn = g["ffn"]
         if ffn["kind"] == "moe":
             out += _moe(ffn, c, layers)
+        elif c.mt == "opt":
+            _check_div(ffn["intermediate"], c.tp, "FFN units", c)
+            block = f"{c.decoder}.layers.{{i}}"
+            out += _linear(f"{block}.fc1", _MLP, "colwise", bias=ffn["bias"], layers=layers)
+            out += _linear(f"{block}.fc2", _MLP, "rowwise", bias=ffn["bias"], layers=layers)
         else:
             out += _dense(c, layers, "feed_forward" if c.mt == "llama4" else "mlp")
     vocab = int(spec["vocab"])
     _check_div(vocab, c.tp, "vocabulary rows", c)
-    out.append(Param("model.embed_tokens.weight", _COL, "embedding", None,
-                     "model.embed_tokens", "vocab"))  # fmt: skip
+    embed = f"{c.decoder}.embed_tokens"
+    out.append(Param(f"{embed}.weight", _COL, "embedding", None, embed, "vocab"))
+    if c.mt == "opt":
+        # Single-layer ranges follow the stage and memory tier of the adjacent block.
+        pos = f"{c.decoder}.embed_positions.weight"
+        out.append(Param(pos, _REP, "position_embedding", (0, 1)))
+        if spec["learned_embeddings"]["word_dim"] != spec["hidden"]:
+            end = int(spec["groups"][-1]["end"])
+            out.append(Param(f"{c.decoder}.project_in.weight", _REP, "embedding_proj", (0, 1)))
+            out.append(
+                Param(f"{c.decoder}.project_out.weight", _REP, "embedding_proj", (end - 1, end))
+            )
     if spec.get("tied_embeddings"):
         c.note("lm_head shares the embedding's weight (tied): it takes the embedding's sharding")
     else:
@@ -368,7 +406,7 @@ def export(
     for p in _coalesce(_params(spec, c)):
         for q, s, kind in _split_ranges(p, ir, kinds, c):
             entry: dict[str, Any] = {"name": q.name, "stage": s, "class": q.cls}
-            if q.layers is not None:
+            if q.layers is not None and "{i}" in q.name:
                 entry["layers"] = list(q.layers)
             if framework == "jax-shardy":
                 entry["partition_spec"] = [list(a) if isinstance(a, tuple) else a for a in q.spec]
@@ -403,7 +441,8 @@ def export(
 
 def expand(entry: Mapping[str, Any], text_model: str = "model") -> Iterator[str]:
     """The concrete parameter names of one ``params`` entry. ``text_model`` replaces the leading
-    ``model`` (e.g. ``model.language_model`` for Gemma 3 or Llama 4 multimodal checkpoints)."""
+    ``model`` (e.g. ``model.language_model`` for Gemma 3, Llama 4 or Mistral 3 multimodal
+    checkpoints)."""
     name = str(entry["name"])
     if name.startswith("model."):
         name = text_model + name[len("model") :]

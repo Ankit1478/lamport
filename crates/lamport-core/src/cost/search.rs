@@ -327,6 +327,8 @@ impl CostModel<'_> {
             mut cost,
         } = self.stage_keys(&one, &st, pp)?;
         let mut exact = vec![false; cost.len()];
+        // Rank partitions by the cycle the step charges, engine stage overhead included (#493).
+        let stage_c0 = self.stage_overhead(split, mode == Mode::Hal);
         let costs = |cost: &[f64]| -> Vec<Vec<f64>> {
             index
                 .iter()
@@ -344,7 +346,8 @@ impl CostModel<'_> {
                 .collect()
         };
         loop {
-            let Some((lower, sizes)) = self.best_partition(split, &st, &costs(&cost), l, pp)?
+            let Some((lower, sizes)) =
+                self.best_partition(split, &st, &costs(&cost), l, pp, stage_c0)?
             else {
                 return Ok(None);
             };
@@ -495,7 +498,10 @@ impl CostModel<'_> {
 
     /// The partition of `l` layers into `pp` stages minimising the step time for stage costs
     /// `cost[i][j]` (layers `[i, j)`): a min-sum programme with one group in flight; with `G`
-    /// groups, every distinct stage cost tried as the largest allowed.
+    /// groups, every distinct stage cost tried as the largest allowed. `stage_c0` is the engine
+    /// overhead each stage pays ([`CostModel::stage_overhead`]), so the objective is the cycle
+    /// the step charges; the cycle rises with both the slowest stage and the sum, so the
+    /// min-sum partition under each cap still reaches its optimum.
     fn best_partition(
         &self,
         split: &Plan,
@@ -503,6 +509,7 @@ impl CostModel<'_> {
         cost: &[Vec<f64>],
         l: usize,
         pp: usize,
+        stage_c0: f64,
     ) -> Result<Option<(f64, Vec<usize>)>, CostError> {
         let caps: Vec<f64> = if split.groups_in_flight <= 1 {
             vec![f64::INFINITY]
@@ -529,7 +536,7 @@ impl CostModel<'_> {
                 a += n;
             }
             let total: f64 = times.iter().sum();
-            let obj = self.pipeline_bound(split, st, &times, total)?;
+            let obj = self.pipeline_cycle_bound(split, st, &times, total, stage_c0)?;
             if best.as_ref().is_none_or(|(b, _)| obj < *b) {
                 best = Some((obj, sizes));
             }
@@ -603,12 +610,26 @@ impl CostModel<'_> {
         stage_times: &[f64],
         total: f64,
     ) -> Result<f64, CostError> {
+        self.pipeline_cycle_bound(plan, st, stage_times, total, 0.0)
+    }
+
+    /// TPOT of the pipeline cycle `step` charges for these stage times:
+    /// `max(G·(slowest + c0), G·host, sum + hops + host + (pp − 1)·c0)` with `c0 = stage_c0`.
+    /// [`Self::pipeline_bound`] passes zero, a lower bound in every mode.
+    fn pipeline_cycle_bound(
+        &self,
+        plan: &Plan,
+        st: &State,
+        stage_times: &[f64],
+        total: f64,
+        stage_c0: f64,
+    ) -> Result<f64, CostError> {
         #[allow(clippy::cast_precision_loss)]
         let t_cpu = self.calib.c0_s + self.calib.c1_s * st.batch() as f64;
         let hop = self.hop_time(plan, st)?;
         let g = f64::from(plan.groups_in_flight);
         let loop_t = if plan.pp > 1 {
-            total + f64::from(plan.pp) * hop + t_cpu
+            total + f64::from(plan.pp) * hop + t_cpu + f64::from(plan.pp - 1) * stage_c0
         } else {
             total + t_cpu
         };
@@ -616,7 +637,7 @@ impl CostModel<'_> {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        Ok((g * max_stage).max(g * t_cpu).max(loop_t) / st.tokens_per_step()?)
+        Ok((g * (max_stage + stage_c0)).max(g * t_cpu).max(loop_t) / st.tokens_per_step()?)
     }
 
     /// Directed-downward-rounded [`Self::pipeline_bound`], guaranteeing the returned TPOT bound
@@ -819,16 +840,87 @@ impl CostModel<'_> {
         state: &State,
         space: &SplitSpace,
     ) -> Result<Option<f64>, CostError> {
+        self.tpot_floor_within(base, state, space, Mode::Engine, None, &[])
+    }
+
+    /// As [`CostModel::tpot_floor`], tightened where it matters: a candidate split whose cheap
+    /// bound is below `limit` also takes the capacity-aware LP relaxation of its placement
+    /// ([`CostModel::lp_bound`], the bound the search itself prunes by), and a split that
+    /// nothing fits even fractionally drops out. Every term is a lower bound on that split's
+    /// TPOT, so the result still bounds every plan the search can return. The cheap bound
+    /// ignores tier capacity, so on a machine whose weights spill to a slow tier it can sit
+    /// orders of magnitude below the real TPOT; the LP does not (#365). With `limit` `None`
+    /// this is the cheap floor. None if no candidate split is valid or fits.
+    ///
+    /// With `eval` states, the candidates are still the splits the search for `state` can
+    /// return, but each is bounded at every `eval` state and keeps the least: a lower bound on
+    /// the TPOT of any placement of that split at any of those states. A colocated instance
+    /// runs its batch-`b` plan at fewer decodes than `b`, so its TPOT is bounded this way over
+    /// the states it is priced at (#365). A split that cannot be evaluated at an `eval` state,
+    /// or that nothing fits there, bounds nothing and counts as zero.
+    ///
+    /// # Errors
+    /// If the solver fails.
+    pub fn tpot_floor_within(
+        &self,
+        base: &Plan,
+        state: &State,
+        space: &SplitSpace,
+        mode: Mode,
+        limit: Option<f64>,
+        eval: &[State],
+    ) -> Result<Option<f64>, CostError> {
         let mut cache = UniformEmaxCache::new();
         let mut floor: Option<f64> = None;
         for p in candidates(self.model, base, space, state.batch()) {
-            match self.candidate_bound(&p, state, space, &mut cache) {
-                Ok(b) => floor = Some(floor.map_or(b, |f| f.min(b))),
-                Err(CostError::Plan(_)) => {}
-                Err(e) => return Err(e),
-            }
+            let b = if eval.is_empty() {
+                match self.split_floor(&p, state, space, mode, limit, &mut cache)? {
+                    Some(b) => b,
+                    None => continue,
+                }
+            } else {
+                // Only a split the search for `state` could return counts.
+                match self.candidate_bound(&p, state, space, &mut cache) {
+                    Ok(_) => {}
+                    Err(CostError::Plan(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+                let mut least = f64::INFINITY;
+                for e in eval {
+                    let at = self.split_floor(&p, e, space, mode, limit, &mut cache)?;
+                    least = least.min(at.unwrap_or(0.0));
+                }
+                least
+            };
+            floor = Some(floor.map_or(b, |f| f.min(b)));
         }
         Ok(floor)
+    }
+
+    /// One split's TPOT lower bound at `state`: the cheap bound, and where it is below `limit`
+    /// the LP relaxation too. None if the split is invalid for `state` or nothing fits.
+    fn split_floor(
+        &self,
+        p: &Plan,
+        state: &State,
+        space: &SplitSpace,
+        mode: Mode,
+        limit: Option<f64>,
+        cache: &mut UniformEmaxCache,
+    ) -> Result<Option<f64>, CostError> {
+        let cheap = match self.candidate_bound(p, state, space, cache) {
+            Ok(b) => b,
+            Err(CostError::Plan(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match limit {
+            Some(lim) if cheap < lim => match self.lp_bound(p, state, mode) {
+                Ok(Some(lp)) => Ok(Some(lp.max(cheap))),
+                Ok(None) | Err(CostError::Plan(_)) => Ok(None),
+                Err(e) => Err(e),
+            },
+            _ => Ok(Some(cheap)),
+        }
     }
 
     /// Minimise TPOT over the split space with the optimal placement for each split.
@@ -1662,6 +1754,7 @@ mod tests {
             draft: None,
             vocab,
             hidden,
+            word_width: hidden,
             head_width: hidden,
             tied: false,
             outer_norms: 0,
@@ -2235,6 +2328,7 @@ mod tests {
             draft: None,
             vocab: 1_000_000,
             hidden: 1_000,
+            word_width: 1_000,
             head_width: 1_000,
             tied: false,
             outer_norms: 0,
@@ -2335,6 +2429,9 @@ mod tests {
                     ..State::default()
                 };
                 let floor = cm.tpot_floor(&base, &state, &space).expect("floor");
+                let tight = cm
+                    .tpot_floor_within(&base, &state, &space, Mode::Hal, Some(f64::INFINITY), &[])
+                    .expect("tight floor");
                 let best = cm
                     .search(&base, &state, &space, Mode::Hal, true)
                     .expect("search")
@@ -2347,6 +2444,41 @@ mod tests {
                         b.step.tpot
                     );
                     assert!(f > 0.0);
+                    let t = tight.expect("a feasible plan fits fractionally");
+                    assert!(t >= f, "{stages:?} batch {batch}: tight {t} < cheap {f}");
+                    assert!(
+                        t <= b.step.tpot,
+                        "{stages:?} batch {batch}: tight {t} > {}",
+                        b.step.tpot
+                    );
+                    // Bounded at fewer decodes, the floor is at most the chosen plan's TPOT
+                    // there, as a colocated instance prices it.
+                    let fewer: Vec<State> = [1usize, batch.div_ceil(2)]
+                        .iter()
+                        .map(|&k| State {
+                            contexts: vec![512.0; k],
+                            ..State::default()
+                        })
+                        .collect();
+                    let at_fewer = cm
+                        .tpot_floor_within(
+                            &base,
+                            &state,
+                            &space,
+                            Mode::Hal,
+                            Some(f64::INFINITY),
+                            &fewer,
+                        )
+                        .expect("eval floor")
+                        .expect("a candidate split");
+                    for e in &fewer {
+                        let got = cm.step(&b.plan, e, true).expect("step").tpot;
+                        assert!(
+                            at_fewer <= got,
+                            "{stages:?} batch {batch} at {}: {at_fewer} > {got}",
+                            e.contexts.len()
+                        );
+                    }
                 }
             }
         }

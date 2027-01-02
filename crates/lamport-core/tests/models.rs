@@ -42,16 +42,56 @@ fn dense_and_moe_totals_are_exact() {
         ("bloom-560m", 1_118_429_184),
         ("bloom-7b1", 14_138_032_128),
         ("bloom-176b", 352_494_542_848),
+        // OPT-350M uses a single PyTorch archive (see models/README.md).
+        ("opt-350m", 662_392_832),
+        ("opt-13b", 25_706_946_560),
+        ("opt-30b", 59_949_080_576),
         // Float16 PyTorch archive, excluding the two shared buffers (models/README.md).
         ("gpt-j-6b", 12_101_765_568),
         ("olmo-2-0425-1b-instruct", 2_969_833_472),
         ("olmo-2-1124-7b-instruct", 14_597_234_688),
         ("olmo-2-1124-13b-instruct", 27_432_396_800),
         ("olmo-2-0325-32b-instruct", 64_468_559_872),
+        // Phi-3 family (`phi3`): fused QKV and gate/up, no biases; Phi-4-mini ties its head.
+        ("phi-4", 29_319_014_400),
+        ("phi-4-mini-instruct", 7_672_043_520),
+        ("phi-3-mini-4k-instruct", 7_642_159_104),
+        ("phi-3-medium-4k-instruct", 27_920_476_160),
+        // Same shapes as Phi-3-mini-4k, but a 262,144-token window and longrope scaling.
+        ("phi-3.5-mini-instruct", 7_642_159_104),
     ] {
         let s = spec(name).summary();
         assert_eq!(s.total_params, total_size_bytes / 2, "{name}");
     }
+}
+
+#[test]
+fn opt_position_lookup_is_stored_only_on_the_first_stage() {
+    use lamport_core::cost::{Calib, CostModel, Inventory, Plan, State};
+    use lamport_core::machine::{Machine, NumFormat};
+
+    let inv = Inventory::from_spec(&spec("opt-350m"));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../machines/a100x8-nvlink.yaml");
+    let machine = Machine::load(path).unwrap().machine;
+    let cm = CostModel::new(&inv, &machine, Calib::default());
+    let plan = Plan {
+        tp: 4,
+        pp: 2,
+        weight_format: NumFormat::Fp16,
+        ..Plan::default()
+    };
+    let state = State {
+        contexts: vec![128.0],
+        ..State::default()
+    };
+    let first = cm.layer_terms(&inv.layers[0], &plan, &state).unwrap();
+    let last = cm.layer_terms(&inv.layers[23], &plan, &state).unwrap();
+    let table = 2.0 * 2050.0 * 1024.0;
+    assert!((first.stored[0] - first.read[0] - table).abs() < 1e-9);
+    assert_eq!(first.read, last.read);
+    // Equal halves each hold one token shard and one unsharded projection.
+    let stages = cm.stage_weight_bytes(&plan).unwrap();
+    assert!((stages[0]["hbm"] - stages[1]["hbm"] - table).abs() < 1e-9);
 }
 
 #[test]
@@ -354,6 +394,228 @@ fn smollm3_tied_head_and_nope_windows() {
     assert!(!flags.tied_embeddings);
     assert_eq!(spans(flags), [(0, 2, Some(512)), (2, 4, None)]);
     assert!(with(r#", "no_rope_layers":[1]"#).is_err());
+}
+
+/// Phi-3 / Phi-4: dense GQA with fused, unbiased projections. A positive sliding window
+/// applies to every layer; `partial_rotary_factor` changes neither parameters nor KV.
+#[test]
+fn phi3_family_shapes_windows_and_tying() {
+    use lamport_core::model::Attention;
+    // (name, tied, window, heads, kv_heads, kv elements per token)
+    for (name, tied, window, heads, kv_heads, kv) in [
+        ("phi-4", false, None, 40, 10, 40 * 2 * 10 * 128),
+        (
+            "phi-4-mini-instruct",
+            true,
+            Some(262_144),
+            24,
+            8,
+            32 * 2 * 8 * 128,
+        ),
+        (
+            "phi-3-mini-4k-instruct",
+            false,
+            Some(2047),
+            32,
+            32,
+            32 * 2 * 32 * 96,
+        ),
+        (
+            "phi-3-medium-4k-instruct",
+            false,
+            Some(2047),
+            40,
+            10,
+            40 * 2 * 10 * 128,
+        ),
+        (
+            "phi-3.5-mini-instruct",
+            false,
+            Some(262_144),
+            32,
+            32,
+            32 * 2 * 32 * 96,
+        ),
+    ] {
+        let m = spec(name);
+        assert_eq!(m.tied_embeddings, tied, "{name}");
+        assert_eq!(m.groups.len(), 1, "{name}");
+        let g = &m.groups[0];
+        assert_eq!(g.window, window, "{name}");
+        assert!(
+            matches!(
+                g.attention,
+                Attention::Gqa {
+                    heads: h,
+                    kv_heads: k,
+                    qkv_bias: false,
+                    out_bias: false,
+                    qk_norm: false,
+                    ..
+                } if h == heads && k == kv_heads
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                g.ffn,
+                Ffn::Dense {
+                    gated: true,
+                    bias: false,
+                    ..
+                }
+            ),
+            "{name}"
+        );
+        assert_eq!(m.summary().kv_elements_per_token, kv, "{name}");
+    }
+
+    let phi3 = |extra: &str| {
+        let text = format!(
+            r#"{{"model_type": "phi3", "architectures": ["Phi3ForCausalLM"],
+            "hidden_size": 64, "vocab_size": 10, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2,
+            "intermediate_size": 128{extra}}}"#
+        );
+        ModelSpec::from_hf_config_str("p", &text)
+    };
+    // Untied by default; partial rotary leaves the summary untouched.
+    let plain = phi3("").unwrap();
+    assert!(!plain.tied_embeddings);
+    let partial = phi3(r#", "partial_rotary_factor": 0.75"#).unwrap();
+    assert_eq!(partial.summary(), plain.summary());
+    // The standard Phi-3 auto_map is read as data, never executed; other remote code is refused.
+    assert!(
+        phi3(r#", "auto_map": {"AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"}"#).is_ok()
+    );
+    let remote = phi3(r#", "auto_map": {"AutoModelForCausalLM": "evil.Model"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(remote.contains("auto_map"), "{remote}");
+    for extra in [
+        r#", "attention_bias": true"#,
+        r#", "mlp_bias": true"#,
+        r#", "lm_head_bias": true"#,
+        r#", "hidden_act": "gelu""#,
+        r#", "partial_rotary_factor": 1.5"#,
+        r#", "full_attn_mod": 4"#,
+    ] {
+        assert!(phi3(extra).is_err(), "{extra}");
+    }
+}
+
+/// Ministral 3 (14B and 3B: `mistral3`, Pixtral vision) and Devstral 2 (flat `ministral3`). The
+/// text elements split by the dtype the FP8 checkpoints store them in: attention and MLP in
+/// `F8_E4M3`; embedding, head and norms in BF16. With the unmodelled vision tower and projector
+/// and the BF16 quantization scales (14 scalars a layer, not parameters) they are every element
+/// in the safetensors headers of each pinned revision.
+#[test]
+fn ministral3_matches_checkpoint_elements() {
+    const TOWER: u64 = 403_305_472;
+    const PROJECTOR_14B: u64 = 35_652_608;
+    const PROJECTOR_3B: u64 = 16_778_240;
+    // (name, F8 text, BF16 text, vision, scales, header total, tied, KV elements per token)
+    for (name, f8, bf16, vision, scales, checkpoint, tied, kv) in [
+        (
+            "ministral-3-14b",
+            12_163_481_600,
+            1_342_592_000,
+            TOWER + PROJECTOR_14B,
+            560,
+            13_945_032_240,
+            false,
+            40 * 2 * 8 * 128,
+        ),
+        (
+            "ministral-3-3b",
+            3_026_190_336,
+            402_816_000,
+            TOWER + PROJECTOR_3B,
+            364,
+            3_849_090_412,
+            true,
+            26 * 2 * 8 * 128,
+        ),
+        (
+            "devstral-2-123b",
+            121_802_588_160_u64,
+            3_223_400_448_u64,
+            0,
+            1_232,
+            125_025_989_840_u64,
+            false,
+            88 * 2 * 8 * 128,
+        ),
+    ] {
+        let m = spec(name);
+        let s = m.summary();
+        let class = |c| s.params_by_class.get(&c).copied().unwrap_or(0);
+        let matrices =
+            class(TensorClass::AttnQkv) + class(TensorClass::AttnOut) + class(TensorClass::Mlp);
+        assert_eq!(matrices, f8, "{name}");
+        assert_eq!(s.total_params - matrices, bf16, "{name}");
+        assert_eq!(s.total_params + vision + scales, checkpoint, "{name}");
+        assert_eq!(m.tied_embeddings, tied, "{name}");
+        assert_eq!(s.kv_elements_per_token, kv, "{name}");
+        assert!(m.groups.iter().all(|g| g.window.is_none()), "{name}");
+    }
+}
+
+#[test]
+fn ministral3_tying_windows_and_refusals() {
+    let text = |extra: &str| {
+        format!(
+            r#"{{"model_type": "ministral3", "hidden_size": 64, "vocab_size": 10,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "intermediate_size": 128{extra}}}"#
+        )
+    };
+    let nest = |outer: &str, inner: String| {
+        format!(r#"{{"model_type": "mistral3"{outer}, "text_config": {inner}}}"#)
+    };
+    let load = |config: String| ModelSpec::from_hf_config_str("m", &config);
+    let (yes, no) = (
+        r#", "tie_word_embeddings": true"#,
+        r#", "tie_word_embeddings": false"#,
+    );
+    // The text value, else the outer one, else false.
+    for (config, tied) in [
+        (text(""), false),
+        (text(yes), true),
+        (nest("", text("")), false),
+        (nest(yes, text("")), true),
+        (nest(yes, text(no)), false),
+        (nest("", text(yes)), true),
+    ] {
+        assert_eq!(
+            load(config.clone()).unwrap().tied_embeddings,
+            tied,
+            "{config}"
+        );
+    }
+    // A positive sliding window windows every layer.
+    let window = r#", "sliding_window": 8"#;
+    for config in [text(window), nest("", text(window))] {
+        let m = load(config).unwrap();
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.groups[0].window, Some(8));
+    }
+    let refusal = |config: String| load(config).unwrap_err().to_string();
+    for field in ["attention_bias", "mlp_bias"] {
+        let bias = format!(r#", "{field}": true"#);
+        for config in [text(&bias), nest("", text(&bias))] {
+            let err = refusal(config);
+            assert!(err.contains(&format!("config field {field}")), "{err}");
+        }
+    }
+    for other in ["mistral", "llama"] {
+        let err = refusal(nest("", text("").replace("ministral3", other)));
+        assert!(
+            err.contains("text_config.model_type") && err.contains(&format!("got \"{other}\"")),
+            "{err}"
+        );
+    }
+    assert!(refusal(r#"{"model_type": "mistral3"}"#.into()).contains("text_config"));
 }
 
 #[test]
@@ -1726,5 +1988,123 @@ fn minimax_m2_refuses_unmodelled_variants() {
             field
         };
         assert!(err.contains(named), "{field}: {err}");
+    }
+}
+
+/// `baidu/ERNIE-4.5-21B-A3B-PT` at 87db95487941cb39592ee0abca3b9155a6d19c5c: layer 0 dense,
+/// layers 1-27 MoE (64 routed experts and a shared expert two wide), one dense MTP layer. Every
+/// tensor is BF16 except each MoE layer's router (`gate.weight` and
+/// `moe_statics.e_score_correction_bias`) in FP32; the head is tied. The index's `total_size` is
+/// 43,906,162,432 bytes.
+#[test]
+fn ernie45_moe_matches_checkpoint_bytes() {
+    let m = spec("ernie-4.5-21b-a3b");
+    let s = m.summary();
+    assert!(m.tied_embeddings);
+    assert_eq!(s.total_params, 21_825_437_888);
+    assert_eq!(s.mtp_params, 123_217_920);
+    let elements = s.total_params + s.mtp_params;
+    assert_eq!(elements, 21_948_655_808);
+    let f32_elements = s.params_by_class[&TensorClass::Router];
+    assert_eq!(f32_elements, 27 * (64 * 2560 + 64));
+    assert_eq!(elements - f32_elements, 21_944_230_400);
+    assert_eq!(
+        2 * (elements - f32_elements) + 4 * f32_elements,
+        43_906_162_432
+    );
+    assert_eq!(s.layers, 28);
+    assert_eq!(s.kv_elements_per_token, 28 * 2 * 4 * 128);
+
+    assert_eq!(m.groups.len(), 3);
+    let [dense, moe, mtp] = [m.groups[0], m.groups[1], m.groups[2]];
+    assert_eq!((dense.start, dense.end), (0, 1));
+    assert!(matches!(
+        dense.ffn,
+        Ffn::Dense {
+            intermediate: 12288,
+            ..
+        }
+    ));
+    assert_eq!((moe.start, moe.end), (1, 28));
+    assert!(matches!(
+        moe.ffn,
+        Ffn::Moe {
+            experts: 64,
+            top_k: 6,
+            expert_intermediate: 1536,
+            shared_intermediate: 3072,
+            router_bias: true,
+            ..
+        }
+    ));
+    assert_eq!(mtp.role, LayerRole::Mtp);
+    assert_eq!((mtp.start, mtp.end), (28, 29));
+    assert_eq!(mtp.ffn, dense.ffn);
+    assert_eq!(mtp.mtp_norms(), 2); // mtp_emb_norm and mtp_hidden_norm only
+}
+
+/// `baidu/ERNIE-4.5-VL-28B-A3B-PT`'s MoE field shapes (one entry per modality, under its own
+/// `model_type`) are reported as unsupported, not as a type error.
+#[test]
+fn ernie45_vl_is_unsupported() {
+    let mut c: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../models/ernie-4.5-21b-a3b/config.json"
+    ))
+    .unwrap();
+    c["model_type"] = "ernie4_5_moe_vl".into();
+    c["moe_intermediate_size"] = serde_json::json!([1536, 512]);
+    c["moe_num_experts"] = serde_json::json!([64, 64]);
+    c["moe_layer_start_index"] = serde_json::json!([1, 1]);
+    c["moe_layer_end_index"] = serde_json::json!([29, 28]);
+    let err = ModelSpec::from_hf_config_str("vl", &c.to_string()).unwrap_err();
+    assert!(
+        matches!(&err, lamport_core::model::hf::SpecError::Unsupported(t) if t == "ernie4_5_moe_vl"),
+        "{err}"
+    );
+}
+
+/// ERNIE's MoE layer range (end -1 = last layer, interval on `i + 1`) and the refusals.
+#[test]
+fn ernie45_moe_layer_range_and_rejections() {
+    let base = include_str!("../../../models/ernie-4.5-21b-a3b/config.json");
+    let with = |key: &str, value: serde_json::Value| {
+        let mut c: serde_json::Value = serde_json::from_str(base).unwrap();
+        c[key] = value;
+        ModelSpec::from_hf_config_str("ernie", &c.to_string())
+    };
+    let moe_layers = |m: &ModelSpec| -> Vec<u32> {
+        m.decoder_groups()
+            .filter(|g| matches!(g.ffn, Ffn::Moe { .. }))
+            .flat_map(|g| g.start..g.end)
+            .collect()
+    };
+    let m = with("moe_layer_end_index", (-1).into()).unwrap();
+    assert_eq!(moe_layers(&m), (1..28).collect::<Vec<_>>());
+    let m = with("moe_layer_end_index", 3.into()).unwrap();
+    assert_eq!(moe_layers(&m), vec![1, 2, 3]);
+    let m = with("moe_layer_interval", 2.into()).unwrap();
+    assert_eq!(moe_layers(&m), (1..28).step_by(2).collect::<Vec<_>>());
+
+    for (field, value) in [
+        ("moe_num_experts", serde_json::json!([64, 64])),
+        ("moe_intermediate_size", serde_json::json!([1536, 512])),
+        ("moe_layer_start_index", serde_json::json!([1, 1])),
+        ("moe_layer_end_index", serde_json::json!([27, 26])),
+        ("use_bias", true.into()),
+        ("vision_config", serde_json::json!({})),
+        ("moe_layer_end_index", (-2).into()),
+        ("moe_layer_interval", 0.into()),
+        ("moe_k", 65.into()),
+        ("moe_num_shared_experts", serde_json::Value::Null),
+        ("moe_layer_start_index", (-1).into()),
+        ("moe_layer_interval", (-1).into()),
+        ("moe_num_shared_experts", (-1).into()),
+        ("moe_num_shared_experts", (1 << 22).into()),
+    ] {
+        let err = with(field, value.clone()).unwrap_err();
+        assert!(
+            matches!(err, lamport_core::model::hf::SpecError::Field { field: f, .. } if f == field),
+            "{field} = {value}: {err}"
+        );
     }
 }

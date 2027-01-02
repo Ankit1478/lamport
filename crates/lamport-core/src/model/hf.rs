@@ -5,11 +5,12 @@
 //!
 //! | Adapter | `model_type` |
 //! |---|---|
-//! | dense GQA | `granite`, `llama`, `mistral`, `olmo2`, `qwen` (MHA), `qwen2`, `qwen3` |
-//! | MHA + affine LayerNorm + dense GELU | `bloom`, `gptj` |
+//! | dense GQA | `granite`, `llama`, `mistral`, `mistral3` (its `text_config`), `ministral3`, `olmo2`, `phi3`, `qwen` (MHA), `qwen2`, `qwen3`, `smollm3` |
+//! | MHA + affine LayerNorm + ungated MLP | `bloom`, `gptj`, `opt` |
 //! | dense GQA + sandwich norms + sliding windows | `gemma2`, `gemma3_text`, `gemma3` (its `text_config`) |
 //! | as Gemma 3, wider global layers, optional parallel MoE | `gemma4`, `gemma4_unified` (their `text_config`), `gemma4_text`, `gemma4_unified_text` |
 //! | MoE | `qwen2_moe`, `qwen3_moe`, `mixtral` |
+//! | GQA + dense layers + MoE with shared experts + dense MTP | `ernie4_5_moe` |
 //! | MoE + chunked attention | `llama4` (its `text_config`), `llama4_text` |
 //! | Gated DeltaNet + gated attention + dense/MoE + MTP | `qwen3_next`, `qwen3_5` (its `text_config`), `qwen3_5_text`, `qwen3_5_moe` (its `text_config`), `qwen3_5_moe_text` |
 //! | GQA + sinks + MoE | `gpt_oss` |
@@ -26,8 +27,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Attention, CompressedCache, Compressor, Ffn, Indexer, LayerGroup, LayerRole, ModelSource,
-    ModelSpec, OutLora, VisionEncoder,
+    Attention, CompressedCache, Compressor, Ffn, Indexer, LayerGroup, LayerRole, LearnedEmbeddings,
+    ModelSource, ModelSpec, OutLora, VisionEncoder,
 };
 
 /// Largest config accepted, in bytes.
@@ -60,7 +61,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
+const SUPPORTED: &str = "llama, mistral, mistral3, ministral3, granite, bloom, gptj, opt, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, ernie4_5_moe, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -80,6 +81,11 @@ pub(crate) struct HfConfig {
     pub(crate) qkv_bias: Option<bool>,
     pub(crate) use_qk_norm: Option<bool>,
     pub(crate) mlp_bias: Option<bool>,
+    // Geometry resolved by the family-specific adapter, never accepted from raw JSON.
+    #[serde(skip)]
+    learned_embeddings: Option<LearnedEmbeddings>,
+    #[serde(skip)]
+    outer_norm_vectors: Option<u32>,
     // MoE (Qwen / Mixtral)
     pub(crate) num_experts: Option<u32>,
     pub(crate) num_local_experts: Option<u32>,
@@ -89,6 +95,14 @@ pub(crate) struct HfConfig {
     pub(crate) shared_expert_intermediate_size: Option<u32>,
     pub(crate) decoder_sparse_step: Option<u32>,
     pub(crate) mlp_only_layers: Option<Vec<u32>>,
+    // ERNIE 4.5 MoE
+    pub(crate) moe_num_experts: Option<u32>,
+    // Signed so the adapter can refuse a negative value by name.
+    pub(crate) moe_num_shared_experts: Option<i64>,
+    pub(crate) moe_k: Option<u32>,
+    pub(crate) moe_layer_start_index: Option<i64>,
+    pub(crate) moe_layer_end_index: Option<i64>,
+    pub(crate) moe_layer_interval: Option<i64>,
     // DeepSeek
     pub(crate) n_routed_experts: Option<u32>,
     pub(crate) n_shared_experts: Option<u32>,
@@ -270,6 +284,7 @@ fn group_layers(
                 extra_norms: false,
                 single_norm: false,
                 norm_bias: false,
+                no_head_norm: false,
                 compressed: None,
             }),
         }
@@ -294,7 +309,7 @@ fn rope_flags(c: &HfConfig, n: u32) -> Result<Vec<bool>, SpecError> {
 }
 
 /// Each decoder layer's attention span. `layer_types` (current HF configs) decides when present;
-/// otherwise Mistral/Mixtral window every layer by `sliding_window`, Qwen2/Qwen3 window layers
+/// otherwise Mistral/Mixtral/Phi-3 window every layer by `sliding_window`, Qwen2/Qwen3 window layers
 /// `>= max_window_layers` only when `use_sliding_window` is set, and Llama 4 chunks the RoPE
 /// layers (`no_rope_layers[i] == 1`; by default all but every `no_rope_layer_interval`-th) by
 /// `attention_chunk_size` when it is set, Gemma 2 windows the even layers, and Gemma 3 windows
@@ -337,7 +352,7 @@ fn spans(c: &HfConfig, mt: &str, n: u32) -> Result<Vec<Span>, SpecError> {
     }
     let all = |w: Option<u32>| vec![win(w); n as usize];
     Ok(match mt {
-        "mistral" | "mixtral" => all(c.sliding_window.filter(|&w| w > 0)),
+        "mistral" | "mixtral" | "phi3" => all(c.sliding_window.filter(|&w| w > 0)),
         "deepseek_v4" => all(c.sliding_window),
         // The legacy Qwen2-MoE FlashAttention path and modern Transformers disagree
         // on the window schedule. Only explicit layer_types disambiguate it.
@@ -405,6 +420,7 @@ fn with_spans(groups: Vec<LayerGroup>, w: &[Span]) -> Vec<LayerGroup> {
                         && p.extra_norms == g.extra_norms
                         && p.single_norm == g.single_norm
                         && p.norm_bias == g.norm_bias
+                        && p.no_head_norm == g.no_head_norm
                         && p.window == window
                         && p.chunk == chunk
                         && p.compressed == g.compressed
@@ -668,6 +684,9 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
         field,
         message: message.into(),
     };
+    if c.model_type.as_deref() == Some("opt") {
+        return opt_config(c, &raw);
+    }
     let alias = |field, long: Option<u32>, short: &'static str| {
         if raw[short].is_null() {
             return req(long, field);
@@ -688,21 +707,12 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
     let h = alias("hidden_size", c.hidden_size, hidden)?;
     let q = alias("num_attention_heads", c.num_attention_heads, "n_head")?;
     let n = alias("num_hidden_layers", c.num_hidden_layers, "n_layer")?;
-    if !h.is_multiple_of(q) {
-        return Err(invalid(
-            "hidden_size",
-            "must divide evenly across attention heads",
-        ));
-    }
     let width = if gptj && !raw["n_inner"].is_null() {
         alias("intermediate_size", c.intermediate_size, "n_inner")?
     } else {
         h.checked_mul(4)
             .ok_or_else(|| invalid("hidden_size", "4h overflows"))?
     };
-    if !raw["architectures"].is_null() && raw["architectures"] != serde_json::json!([arch]) {
-        return Err(invalid("architectures", &format!("expected {arch}")));
-    }
     if gptj {
         if !raw["rotary_dim"].is_null() {
             let dim = alias("rotary_dim", None, "rotary_dim")?;
@@ -724,14 +734,93 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
             }
         }
     }
+    c.hidden_size = Some(h);
+    c.num_attention_heads = Some(q);
+    c.num_hidden_layers = Some(n);
+    c.intermediate_size = Some(width);
+    c.attention_bias = Some(!gptj);
+    c.mlp_bias = Some(true);
+    c.outer_norm_vectors = Some(if gptj { 2 } else { 4 });
+    check_mha(c, &raw, arch)
+}
+
+/// OPT uses learned absolute positions. The two reserved rows belong to the
+/// position table only, even when the token vectors have a different width.
+fn opt_config(c: &mut HfConfig, raw: &serde_json::Value) -> Result<(), SpecError> {
+    let dim = |key: &'static str| req(raw[key].as_u64().and_then(|v| u32::try_from(v).ok()), key);
+    let flag = |key: &'static str, default| match &raw[key] {
+        serde_json::Value::Null => Ok(default),
+        serde_json::Value::Bool(b) => Ok(*b),
+        _ => Err(SpecError::Field {
+            field: key,
+            message: "expected a boolean".into(),
+        }),
+    };
+    for (field, expected) in [
+        ("layer_norm_elementwise_affine", true),
+        ("lm_head_bias", false),
+        ("attn_output_gate", false),
+        ("rotary", false),
+    ] {
+        if flag(field, expected)? != expected {
+            return Err(SpecError::Field {
+                field,
+                message: format!("expected {expected} for OPT"),
+            });
+        }
+    }
+    let h = req(c.hidden_size, "hidden_size")?;
+    let word_dim = if raw["word_embed_proj_dim"].is_null() {
+        h
+    } else {
+        dim("word_embed_proj_dim")?
+    };
+    let position_rows = dim("max_position_embeddings")?
+        .checked_add(2)
+        .ok_or_else(|| SpecError::Field {
+            field: "max_position_embeddings",
+            message: "position table offset overflows".into(),
+        })?;
+    let before = flag("do_layer_norm_before", true)?;
+    let remove = flag("_remove_final_layer_norm", false)?;
+    let bias = flag("enable_bias", true)?;
+    c.learned_embeddings = Some(LearnedEmbeddings {
+        word_dim,
+        position_rows,
+    });
+    c.outer_norm_vectors = Some(if before && !remove { 2 } else { 0 });
+    c.intermediate_size = Some(dim("ffn_dim")?);
+    c.attention_bias = Some(bias);
+    c.mlp_bias = Some(bias);
+    check_mha(c, raw, "OPTForCausalLM")
+}
+
+/// Reject overrides that would make the resolved dense MHA shapes inconsistent.
+fn check_mha(c: &HfConfig, raw: &serde_json::Value, arch: &str) -> Result<(), SpecError> {
+    let invalid = |field, message: &str| SpecError::Field {
+        field,
+        message: message.into(),
+    };
+    let h = req(c.hidden_size, "hidden_size")?;
+    let q = req(c.num_attention_heads, "num_attention_heads")?;
+    let width = req(c.intermediate_size, "intermediate_size")?;
+    if !h.is_multiple_of(q) {
+        return Err(invalid(
+            "hidden_size",
+            "must divide evenly across attention heads",
+        ));
+    }
+    if !raw["architectures"].is_null() && raw["architectures"] != serde_json::json!([arch]) {
+        return Err(invalid("architectures", &format!("expected {arch}")));
+    }
     for (field, value) in [
         ("num_key_value_heads", serde_json::json!(q)),
         ("head_dim", serde_json::json!(h / q)),
         ("n_inner", serde_json::json!(width)),
         ("intermediate_size", serde_json::json!(width)),
-        ("attention_bias", serde_json::Value::Bool(!gptj)),
-        ("qkv_bias", serde_json::Value::Bool(!gptj)),
-        ("mlp_bias", serde_json::Value::Bool(true)),
+        ("attention_bias", serde_json::json!(c.attention_bias)),
+        ("qkv_bias", serde_json::json!(c.attention_bias)),
+        ("mlp_bias", serde_json::json!(c.mlp_bias)),
         ("use_qk_norm", serde_json::Value::Bool(false)),
         ("use_sliding_window", serde_json::Value::Bool(false)),
     ] {
@@ -755,31 +844,108 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
             return Err(invalid(field, "unsupported for this decoder"));
         }
     }
-    c.hidden_size = Some(h);
-    c.num_attention_heads = Some(q);
-    c.num_hidden_layers = Some(n);
-    c.intermediate_size = Some(width);
     Ok(())
 }
 
-/// Affine LayerNorm at the output, plus the embedding norm on BLOOM.
-fn outer_norm_vectors(mt: &str) -> Option<u32> {
-    match mt {
-        "bloom" => Some(4),
-        "gptj" => Some(2),
-        _ => None,
+/// Phi-3 / Phi-4 (`phi3`): a dense GQA decoder whose Q/K/V and gate/up projections are fused
+/// along their output dimension, which leaves the projection shapes (and so the parameter
+/// count and KV traffic) those of the unfused dense GQA adapter. No projection carries a bias,
+/// the MLP is SwiGLU (`hidden_act` silu), and each layer has two RMSNorms. A positive
+/// `sliding_window` windows every layer (see `spans`); `partial_rotary_factor` only says how
+/// much of each head RoPE rotates, so it changes neither parameters nor the KV cache.
+///
+/// The pinned Phi-3/Phi-4-mini configs name remote code in `auto_map`. Lamport never executes
+/// it: the config is read as data, and an `auto_map` entry is accepted only when it names the
+/// standard Phi-3 classes (or Phi-4-mini's tokenizer), whose shapes this adapter models. Any
+/// other remote code is refused rather than guessed at.
+fn phi3_config(text: &str) -> Result<(), SpecError> {
+    let raw: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
+    let invalid = |field, message: &str| SpecError::Field {
+        field,
+        message: message.into(),
+    };
+    let arch = &raw["architectures"];
+    if !arch.is_null() && arch != &serde_json::json!(["Phi3ForCausalLM"]) {
+        return Err(invalid("architectures", "expected Phi3ForCausalLM"));
     }
+    if let Some(auto_map) = raw.get("auto_map").filter(|v| !v.is_null()) {
+        let entries = auto_map
+            .as_object()
+            .ok_or_else(|| invalid("auto_map", "expected an object"))?;
+        for (key, value) in entries {
+            let known = matches!(
+                (key.as_str(), value.as_str()),
+                ("AutoConfig", Some("configuration_phi3.Phi3Config"))
+                    | ("AutoModel", Some("modeling_phi3.Phi3Model"))
+                    | (
+                        "AutoModelForCausalLM",
+                        Some("modeling_phi3.Phi3ForCausalLM")
+                    )
+                    | ("AutoTokenizer", Some("Xenova/gpt-4o"))
+            );
+            if !known {
+                return Err(invalid(
+                    "auto_map",
+                    "remote code is not executed; only the standard Phi-3 classes are modelled",
+                ));
+            }
+        }
+    }
+    for field in ["attention_bias", "mlp_bias", "lm_head_bias"] {
+        if !raw[field].is_null() && raw[field].as_bool() != Some(false) {
+            return Err(invalid(field, "expected false for the Phi-3 decoder"));
+        }
+    }
+    if !raw["hidden_act"].is_null() && raw["hidden_act"].as_str() != Some("silu") {
+        return Err(invalid(
+            "hidden_act",
+            "expected silu (the SwiGLU MLP this adapter models)",
+        ));
+    }
+    if let Some(f) = raw.get("partial_rotary_factor").filter(|v| !v.is_null()) {
+        let ok = f.as_f64().is_some_and(|f| f > 0.0 && f <= 1.0);
+        if !ok {
+            return Err(invalid(
+                "partial_rotary_factor",
+                "expected a number in (0, 1]",
+            ));
+        }
+    }
+    // Phi-4-mini spells a full-attention period of 1: every layer is windowed alike. Any other
+    // period (Phi-3-small's block-sparse schedule) is a different attention pattern.
+    if !raw["full_attn_mod"].is_null() && raw["full_attn_mod"].as_u64() != Some(1) {
+        return Err(invalid(
+            "full_attn_mod",
+            "only 1 is modelled (every layer windowed alike)",
+        ));
+    }
+    for field in [
+        "text_config",
+        "vision_config",
+        "num_experts",
+        "num_local_experts",
+        "n_routed_experts",
+        "moe_intermediate_size",
+        "mtp_num_hidden_layers",
+        "num_nextn_predict_layers",
+    ] {
+        if !raw[field].is_null() {
+            return Err(invalid(field, "unsupported for the Phi-3 decoder"));
+        }
+    }
+    Ok(())
 }
 
-/// Full MHA without a position table (BLOOM ALiBi or GPT-J partial RoPE).
-/// Both have two biased MLP projections. GPT-J shares one pre-norm between
-/// the parallel branches and has no attention projection biases.
+/// Full MHA with two ungated MLP projections. GPT-J shares a pre-norm
+/// between its parallel branches. OPT and BLOOM have two norms per block.
 fn legacy_mha(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
     let gptj = mt == "gptj";
-    let attention = k.gqa(!gptj, !gptj, false)?;
+    let bias = c.attention_bias.unwrap_or(false);
+    let attention = k.gqa(bias, bias, false)?;
     let ffn = Ffn::Dense {
         intermediate: req(c.intermediate_size, "intermediate_size")?,
-        bias: true,
+        bias: c.mlp_bias.unwrap_or(false),
         gated: false,
     };
     let mut groups = group_layers(
@@ -797,7 +963,9 @@ fn legacy_mha(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bo
 /// Dense GQA decoders. Granite's embedding, attention, residual and logit multipliers
 /// are scalars, so they leave projection shapes, stored parameters and KV traffic unchanged.
 fn dense_gqa(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
-    let bias = c.attention_bias.unwrap_or(false);
+    // Phi-3's fused projections are unbiased; `phi3_config` has already refused a biased
+    // config, so this only pins the adapter's reading of the family.
+    let bias = mt != "phi3" && c.attention_bias.unwrap_or(false);
     let mut attention = match mt {
         "qwen" | "qwen2" => k.gqa(true, false, false)?,
         "qwen3" => k.gqa(bias, bias, true)?,
@@ -806,7 +974,7 @@ fn dense_gqa(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, boo
     if let Attention::Gqa { qk_norm_full, .. } = &mut attention {
         *qk_norm_full = mt == "olmo2";
     }
-    let ffn = dense_ffn(c, c.mlp_bias.unwrap_or(false))?;
+    let ffn = dense_ffn(c, mt != "phi3" && c.mlp_bias.unwrap_or(false))?;
     let layers = (0..k.n_layers).map(|_| (attention, ffn));
     Ok((
         group_layers(layers, LayerRole::Decoder, 0),
@@ -886,6 +1054,89 @@ fn moe_gqa(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         layers.push((attention, if is_moe { moe } else { dense_ffn(c, false)? }));
     }
     Ok((group_layers(layers, LayerRole::Decoder, 0), false))
+}
+
+/// ERNIE 4.5 MoE (`ernie4_5_moe`: ERNIE-4.5-21B-A3B): GQA with no biases or QK norm; layer `i`
+/// is MoE when `moe_layer_start_index <= i <= moe_layer_end_index` and `(i + 1)` is a multiple of
+/// `moe_layer_interval` (end `-1` = the last layer), else dense. That is Transformers 5.0.0
+/// (`modeling_ernie4_5_moe.py`, `Ernie4_5_MoeDecoderLayer`) and vLLM's rule; SGLang 1.0.0 counts
+/// the interval from the start index, which is the same at interval 1. MoE layers hold
+/// `moe_num_experts` routed experts (`moe_k` per token), one shared MLP `moe_num_shared_experts`
+/// experts wide, and a router bias (`moe_statics.e_score_correction_bias`, always stored). The
+/// MTP layers (`num_nextn_predict_layers`) are dense, and have no shared-head norm.
+fn ernie4_5_moe(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    let refuse = |field: &'static str, message: &str| SpecError::Field {
+        field,
+        message: message.into(),
+    };
+    if c.use_bias == Some(true) {
+        return Err(refuse("use_bias", "biased projections are not modelled"));
+    }
+    if c.vision_config.is_some() {
+        return Err(refuse("vision_config", "a vision tower is not modelled"));
+    }
+    let attention = k.gqa(false, false, false)?;
+    let experts = req(c.moe_num_experts, "moe_num_experts")?;
+    let top_k = req(c.moe_k, "moe_k")?;
+    if top_k > experts {
+        return Err(SpecError::Field {
+            field: "moe_k",
+            message: format!("{top_k} > {experts} experts"),
+        });
+    }
+    let expert_intermediate = req(c.moe_intermediate_size, "moe_intermediate_size")?;
+    let index =
+        |v: i64, field| u32::try_from(v).map_err(|_| refuse(field, "must be a non-negative u32"));
+    let shared = c
+        .moe_num_shared_experts
+        .ok_or_else(|| refuse("moe_num_shared_experts", "missing"))?;
+    let shared_intermediate = index(shared, "moe_num_shared_experts")?
+        .checked_mul(expert_intermediate)
+        .ok_or_else(|| {
+            refuse(
+                "moe_num_shared_experts",
+                "shared expert width overflows u32",
+            )
+        })?;
+    let moe = Ffn::Moe {
+        experts,
+        top_k,
+        expert_intermediate,
+        shared_intermediate,
+        router_bias: true,
+        hash_table: None,
+        expert_bias: false,
+        shared_gate: false,
+        scaled_router: false,
+        gated: true,
+    };
+    let start = index(
+        c.moe_layer_start_index.unwrap_or(1),
+        "moe_layer_start_index",
+    )?;
+    let end = match c.moe_layer_end_index.unwrap_or(-1) {
+        -1 => k.n_layers - 1,
+        e => index(e, "moe_layer_end_index")?,
+    };
+    let interval = index(c.moe_layer_interval.unwrap_or(1), "moe_layer_interval")?;
+    let interval = req(Some(interval), "moe_layer_interval")?;
+    let dense = dense_ffn(c, false)?;
+    let layers = (0..k.n_layers).map(|i| {
+        let is_moe = i >= start && i <= end && (i + 1).is_multiple_of(interval);
+        (attention, if is_moe { moe } else { dense })
+    });
+    let mut groups = group_layers(layers, LayerRole::Decoder, 0);
+    let mtp = c.num_nextn_predict_layers.unwrap_or(0);
+    let mut mtp_groups = group_layers(
+        (0..mtp).map(|_| (attention, dense)),
+        LayerRole::Mtp,
+        k.n_layers,
+    );
+    for g in &mut mtp_groups {
+        g.no_head_norm = true;
+    }
+    groups.extend(mtp_groups);
+    Ok((groups, true))
 }
 
 /// gpt-oss: GQA with biases and per-head sinks; every layer MoE with biased experts and router.
@@ -1777,6 +2028,33 @@ fn with_v4_caches(
     Ok(out)
 }
 
+/// A list in an ERNIE MoE field fails the typed parse, before `model_type` is dispatched.
+/// ERNIE-4.5-VL (`ernie4_5_moe_vl`) lists some per modality: report it as unsupported, and name
+/// the field in an `ernie4_5_moe` config.
+fn ernie_error(text: &str) -> Option<SpecError> {
+    let raw: serde_json::Value = serde_json::from_str(text).ok()?;
+    match raw["model_type"].as_str()? {
+        "ernie4_5_moe" => {}
+        vl @ "ernie4_5_moe_vl" => return Some(SpecError::Unsupported(vl.into())),
+        _ => return None,
+    }
+    [
+        "moe_num_experts",
+        "moe_num_shared_experts",
+        "moe_intermediate_size",
+        "moe_k",
+        "moe_layer_start_index",
+        "moe_layer_end_index",
+        "moe_layer_interval",
+    ]
+    .into_iter()
+    .find(|f| raw[*f].is_array())
+    .map(|field| SpecError::Field {
+        field,
+        message: "a list is not modelled".into(),
+    })
+}
+
 /// Read the bounded input before adapting any family-specific dimensions.
 fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
     if text.len() as u64 > MAX_CONFIG_BYTES {
@@ -1784,14 +2062,55 @@ fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
             "config is larger than {MAX_CONFIG_BYTES} bytes"
         )));
     }
-    let mut c: HfConfig =
-        serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
+    let mut c: HfConfig = serde_json::from_str(text)
+        .map_err(|e| ernie_error(text).unwrap_or_else(|| SpecError::Parse(e.to_string())))?;
     match c.model_type.as_deref() {
         Some("qwen") => original_qwen(&mut c, text)?,
-        Some("bloom" | "gptj") => legacy_mha_config(&mut c, text)?,
+        Some("bloom" | "gptj" | "opt") => legacy_mha_config(&mut c, text)?,
+        Some("phi3") => phi3_config(text)?,
         _ => {}
     }
     Ok(c)
+}
+
+/// Replace a multimodal config by its `text_config`, which takes the outer tie flag when it has
+/// none of its own.
+fn unwrap_text(c: &mut HfConfig) -> Result<(), SpecError> {
+    let outer_tied = c.tie_word_embeddings;
+    let mut text = *c.text_config.take().ok_or(SpecError::Field {
+        field: "text_config",
+        message: "missing".into(),
+    })?;
+    text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
+    *c = text;
+    Ok(())
+}
+
+/// The text decoder of Ministral 3 and Devstral 2 is Mistral's GQA decoder without biases.
+/// `mistral3` also wraps other text models (`mistral` in older Mistral Small), which were not
+/// checked against a checkpoint.
+fn check_ministral3(c: &HfConfig) -> Result<(), SpecError> {
+    if c.model_type.as_deref() != Some("ministral3") {
+        return Err(SpecError::Field {
+            field: "text_config.model_type",
+            message: format!(
+                "expected \"ministral3\", got {:?}",
+                c.model_type.as_deref().unwrap_or_default()
+            ),
+        });
+    }
+    for (field, bias) in [
+        ("attention_bias", c.attention_bias),
+        ("mlp_bias", c.mlp_bias),
+    ] {
+        if bias == Some(true) {
+            return Err(SpecError::Field {
+                field,
+                message: "expected false for the Ministral 3 decoder".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ModelSpec {
@@ -1808,42 +2127,33 @@ impl ModelSpec {
         // modelled; the vision encoder's weights are not counted (see `models/README.md`).
         let mt = match model_type.as_str() {
             "llama4" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                unwrap_text(&mut c)?;
                 "llama4"
             }
             "llama4_text" => "llama4",
+            // Ministral 3 and Devstral 2 take the `mistral` path. The multimodal checkpoints
+            // (`mistral3`) wrap the decoder in `text_config`; the Pixtral tower is not modelled.
+            "mistral3" | "ministral3" => {
+                if model_type == "mistral3" {
+                    unwrap_text(&mut c)?;
+                }
+                check_ministral3(&c)?;
+                "mistral"
+            }
             // Gemma 3 4B and larger are multimodal: likewise only `text_config` is modelled.
             "gemma3" => {
-                let outer_tied = c.tie_word_embeddings;
                 let v = c.vision_config.take().ok_or(SpecError::Field {
                     field: "vision_config",
                     message: "missing".into(),
                 })?;
                 vision = Some(gemma3_vision(&v, c.mm_tokens_per_image)?);
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                unwrap_text(&mut c)?;
                 "gemma3_text"
             }
             // Qwen3.5 checkpoints are multimodal (`qwen3_5`, `qwen3_5_moe`): only `text_config`
             // is modelled; their dynamic-resolution ViT is not counted (see `models/README.md`).
             "qwen3_5" | "qwen3_5_moe" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                unwrap_text(&mut c)?;
                 if model_type == "qwen3_5" {
                     "qwen3_5_text"
                 } else {
@@ -1854,29 +2164,23 @@ impl ModelSpec {
             // modelled; the vision and audio towers or embedders are not counted
             // (`models/README.md`).
             "gemma4" | "gemma4_unified" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                unwrap_text(&mut c)?;
                 "gemma4_text"
             }
             "gemma4_unified_text" => "gemma4_text",
             other => other,
         };
         let adapter: Adapter = match mt {
-            "llama" | "mistral" | "granite" | "olmo2" | "qwen" | "qwen2" | "qwen3" | "smollm3" => {
-                dense_gqa
-            }
-            "bloom" | "gptj" => legacy_mha,
+            "llama" | "mistral" | "granite" | "olmo2" | "phi3" | "qwen" | "qwen2" | "qwen3"
+            | "smollm3" => dense_gqa,
+            "bloom" | "gptj" | "opt" => legacy_mha,
             "qwen2_moe" | "qwen3_moe" | "mixtral" => moe_gqa,
             "gemma2" | "gemma3_text" => gemma,
             "gemma4_text" => gemma4,
             "llama4" => llama4,
             "qwen3_next" | "qwen3_5_text" | "qwen3_5_moe_text" => qwen3_hybrid,
             "gpt_oss" => gpt_oss,
+            "ernie4_5_moe" => ernie4_5_moe,
             "minimax_m2" => minimax_m2,
             "kimi_linear" => kimi_linear,
             "glm4_moe" => glm4_moe,
@@ -1888,7 +2192,6 @@ impl ModelSpec {
         let common = Common::from_config(&c)?;
         let (hidden, vocab) = (common.hidden, req(c.vocab_size, "vocab_size")?);
         let (groups, tied_default) = adapter(&c, mt, &common)?;
-        let groups = with_spans(groups, &spans(&c, mt, common.n_layers)?);
 
         Ok(ModelSpec {
             name: name.to_owned(),
@@ -1896,8 +2199,9 @@ impl ModelSpec {
             vocab,
             tied_embeddings: c.tie_word_embeddings.unwrap_or(tied_default),
             lm_head_bias: mt == "gptj",
-            outer_norm_vectors: outer_norm_vectors(mt),
-            groups,
+            learned_embeddings: c.learned_embeddings,
+            outer_norm_vectors: c.outer_norm_vectors,
+            groups: with_spans(groups, &spans(&c, mt, common.n_layers)?),
             vision,
             v4_extras: if mt == "deepseek_v4" {
                 let (main, mtp_) = super::v4::extras(&c);
