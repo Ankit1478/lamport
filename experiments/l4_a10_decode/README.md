@@ -11,6 +11,9 @@ One NVIDIA L4 24 GB on Google Cloud, `Qwen3-0.6B-Base` in F16, synchronous llama
 **Main score: the median absolute error on six unseen points fell from 28.4% uncalibrated to 0.4%
 (0.44%).** The worst point is off by 1.47%. The set was scored once.
 
+**On all ten points measured, including 18 and 20 sequences, it is 1.14%.** That is the figure to
+compare with the 0.59% of [#513](https://github.com/inferphysics/lamport/pull/513).
+
 | Batch | Prompt | Measured (ms) | MAD (ms) | Uncalibrated (ms) | Calibrated (ms) | Signed error |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 10 | 1792 | 16.2700 | 0.0254 | 11.6367 | 16.5090 | +1.47% |
@@ -47,6 +50,14 @@ at 16.
 
 ## Why the line breaks at 16
 
+[@strongkeep-debug](https://github.com/strongkeep-debug) named this cutoff
+[on issue 33](https://github.com/inferphysics/lamport/issues/33#issuecomment-8139248771) on 28
+December, before this study. Their RTX 4090 entry
+([#458](https://github.com/inferphysics/lamport/pull/458)) fits above 16 sequences and is 8.83% to
+9.35% too high at 16. They call the cutoff's role unproven. The AI session that prepared this study
+had displayed their comment the day before it found the line in the code, and the protocol should
+have credited them.
+
 In llama.cpp `b13708`, F16 matrix products use the project's own kernel up to 16 columns and cuBLAS
 above ([mmf.cu](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/ggml/src/ggml-cuda/mmf.cu#L181)).
 Lamport's calibration has one line, `c0 + c1 x batch`. Fitted below the switch, it runs 2.2% to 3.5%
@@ -73,6 +84,11 @@ limit of 16 does not explain its error.
   the run only its progress, temperature and power log was read.
 - The [raw-result hashes](https://github.com/inferphysics/lamport/issues/33#issuecomment-8304215374)
   were posted before the fit.
+- **A second, separate study followed.** After this result we ran one with new held-out points, a wider
+  range of prompts and the read bandwidth taken from decode steps. Its
+  [plan](https://github.com/inferphysics/lamport/issues/33#issuecomment-8305676753) was posted before
+  it ran, and it has its own pull request. Nothing from it enters this entry, and the 0.44% stays the
+  submitted score, as the protocol says.
 - The card was 62 to 78 C when it was read, between processes. Clocks and power under load were not
   recorded.
 - The machine files `l4-1` and `a10-1` come with this study. `l4-1` was fixed before the run.

@@ -224,6 +224,72 @@ def _split(result: dict[str, Any]) -> dict[str, Any]:
     return {k: s[k] for k in ("tp", "dp", "pp", "expert_parallel", "groups_in_flight")}
 
 
+class _ColocModel:
+    """Grid, interpolation and TPOT fixed point shared by ``Sizer._coloc_wait`` and
+    ``Sizer._coloc_pool``, so the P99 check and the sizer price the same colocated instance."""
+
+    def __init__(
+        self,
+        b: int,
+        budget: int,
+        out: float,
+        runs: Callable[[int], Sequence[tuple[float, float, float]]],
+        step: Callable[[int], tuple[float, float]],
+    ) -> None:
+        self.b, self.budget, self.out = b, budget, out
+        self.runs, self.step = runs, step
+        self.ks = sorted({b, *(1 << i for i in range(b.bit_length()) if 1 << i < b)})
+        self.memo: dict[int, tuple[float, ...]] = {}
+
+    def grid(self, k: int) -> tuple[float, ...]:
+        # With ``k`` decoding: mean and mean square of the prefill service time, prefill's
+        # own work per request, the pure decode step (seconds per output token), tokens per
+        # step, and a prompt's mean prefill time alone.
+        if k not in self.memo:
+            rs = self.runs(k)
+            t_dec, tps = self.step(k)
+            room = max(1, self.budget - k)
+            fixed = t_dec * tps  # the step's cost with no prefill: weights and the decodes
+            # Under load the scheduler packs prompts into each step's token budget, so a
+            # prompt is charged its own prefill work plus its tokens' share of the step's
+            # fixed cost, not a whole step per chunk.
+            work = [t - n * fixed for t, n, _ in rs]  # prefill's own share of its steps
+            s_c = [w + x / room * fixed for w, (_, _, x) in zip(work, rs, strict=True)]
+            self.memo[k] = (sum(s_c) / len(s_c), sum(x * x for x in s_c) / len(s_c),
+                            max(0.0, sum(work) / len(work)), t_dec, tps,
+                            sum(t for t, _, _ in rs) / len(rs))  # fmt: skip
+        return self.memo[k]
+
+    def at(self, n: float) -> tuple[float, ...]:
+        ks = self.ks
+        if n <= ks[0]:
+            return self.grid(ks[0])
+        i = bisect.bisect_left(ks, n)
+        lo, hi = ks[i - 1], ks[i]
+        f = (n - lo) / (hi - lo)
+        g0, g1 = self.grid(lo), self.grid(hi)
+        return tuple(x + (y - x) * f for x, y in zip(g0, g1, strict=True))
+
+    def tpot(self, lam: float, n: float) -> float:
+        # Each step gives every decode a token; prefill work takes ``lam · E[work]`` of the
+        # time, so decodes see the pure decode step stretched by the rest.
+        _, _, work, t_dec, _, _ = self.at(n)
+        busy = lam * work
+        return math.inf if busy >= 1 else t_dec / (1 - busy)
+
+    def decoding(self, lam: float) -> float | None:
+        """The least ``n`` in ``[0, b]`` with ``n = lam · E[output] · TPOT(n)``; None if
+        the decodes alone would need more than ``b`` slots."""
+        b, out = self.b, self.out
+        if lam * out * self.tpot(lam, b) > b:
+            return None
+        lo, hi = 0.0, float(b)
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if lam * out * self.tpot(lam, mid) > mid else (lo, mid)
+        return hi
+
+
 class Sizer:
     """Prefill/decode sizing for one model, machine and workload."""
 
@@ -234,6 +300,7 @@ class Sizer:
     _pre_budget: dict[int, float]
     _all_miss: dict[int, float]  # prefill instance size: its all-miss rate
     waits: dict[tuple[str, int, int], float]  # instance key: the wait its hit rate was read at
+    _rate_waits: dict[tuple[tuple[str, int, int], float], float]
 
     def __init__(
         self,
@@ -315,7 +382,7 @@ class Sizer:
         # and per instance key (role, devices, batch) its cache in tokens and solved size.
         self._grid: dict[tuple[Any, int, int], tuple[float, int]] = {}
         self.cache: dict[tuple[str, int, int], tuple[float, float]] = {}
-        self._pre_budget, self._all_miss, self.waits = {}, {}, {}
+        self._pre_budget, self._all_miss, self.waits, self._rate_waits = {}, {}, {}, {}
         self.m = machine.load(machine_path).data
         self.n = int(self.m["device_count"])
         self.cache_tier = self._check_cache_tier(prefix_cache_tier)
@@ -623,7 +690,7 @@ class Sizer:
         cap, s = self.cache[key]
         if rate is not None and not self.prefix.fixed:
             s = cap / (rate * self.len.prompt_mean) if rate > 0 else math.inf
-        cache, sec, w = self.prefix, s, self.waits.get(key, 0.0)
+        cache, sec, w = self.prefix, s, self._wait_at_rate(key, rate, s)
         return lambda prompt: prefix.cached_tokens(
             prompt, cache.share(self.quantile(prompt), sec, w)
         )
@@ -638,7 +705,7 @@ class Sizer:
         cap, s = self.cache[key]
         if rate is not None:
             s = cap / (rate * self.len.prompt_mean) if rate > 0 else math.inf
-        cache, sec, w = self.prefix, s, self.waits.get(key, 0.0)
+        cache, sec, w = self.prefix, s, self._wait_at_rate(key, rate, s)
         fast_s = sec * tiers.fast / cap
 
         def wait(prompt: int) -> float:
@@ -730,6 +797,87 @@ class Sizer:
             else:
                 hi = mid
         return best
+
+    def _wait_at_rate(self, key: tuple[str, int, int], rate: float | None, sec: float) -> float:
+        """Mean queue wait for an instance at per-instance arrival ``rate`` with a session curve
+        (decision 0025, #494). Without a session curve the wait is 0; without ``rate`` it is the
+        wait already settled at the analytic rate. At a fixed ``rate``, waiting longer costs hits
+        and so lengthens service, which increases the wait; fixed-point iteration from 0 finds
+        the least steady-state wait (capped if the queue saturates)."""
+        if self.prefix is None or not self.prefix.delayed:
+            return 0.0
+        if rate is None:
+            return self.waits.get(key, 0.0)
+        if rate <= 0:
+            return 0.0
+        ck = (key, rate)
+        if ck in self._rate_waits:
+            return self._rate_waits[ck]
+        kind, d, b = key
+        if kind == "prefill":
+            got_p = self.prefill_plan(d)
+            assert got_p is not None
+            plan = got_p[1]
+
+            def wait_once(w: float) -> float:
+                times = [t for t, _ in self.cached_runs(key, plan, self.chunk, None, sec, wait_s=w)]
+                es = sum(times) / len(times)
+                es2 = sum(t * t for t in times) / len(times)
+                return mg1_wait(rate * es, es, es2)
+        else:
+            got_d = self.decode_plan(d, b)
+            assert got_d is not None
+            plan = got_d[1]
+
+            def wait_once(w: float) -> float:
+                return self._coloc_wait(key, plan, sec, w, rate)
+
+        cap_w = max(self.ttft_budget, self.prefix.delay_s[-1], 1.0) * 1000.0
+        w = 0.0
+        for _ in range(64):
+            nxt = wait_once(w)
+            if not math.isfinite(nxt) or nxt >= cap_w:
+                w = cap_w
+                break
+            if abs(nxt - w) <= 1e-3:
+                w = nxt
+                break
+            w = nxt
+        self._rate_waits[ck] = w
+        return w
+
+    def _coloc_wait(self, key: tuple[str, int, int], plan: dict[str, Any], sec: float,
+                    w: float, rate: float) -> float:  # fmt: skip
+        """Mean queue wait of a colocated instance at arrival ``rate``, with its cache at
+        ``(sec, w)``: the larger of the M/G/1 prefill wait and the M/G/c slot wait."""
+        assert self.prefix is not None
+        _, d, b = key
+        xs = self.len.prompts
+        hs = self.prefix.shares(len(xs), sec, w)
+        todo = [float(max(1, round(x)) - min(prefix.cached_tokens(x, h), max(1, round(x)) - 1))
+                for x, h in zip(xs, hs, strict=True)]  # fmt: skip
+        step = self._coloc_step(d, b, plan)
+        out, out_m2 = self.len.output_mean, self.len.output_m2
+
+        def runs(k: int) -> Sequence[tuple[float, float, float]]:
+            got = self.cached_runs((*key, k), plan, max(1, self.budget - k),
+                                   self.batch_state(k), sec, wait_s=w)  # fmt: skip
+            return [(t, n, x) for (t, n), x in zip(got, todo, strict=True)]
+
+        model = _ColocModel(b, self.budget, out, runs, step)
+        hi = model.decoding(rate)
+        if hi is None:
+            return math.inf
+        es, es2, _, _, _, _ = model.at(hi)
+        rho, t = rate * es, model.tpot(rate, hi)
+        if rho >= 1 or not math.isfinite(t):
+            return math.inf
+        hold = es + out * t
+        if rate * hold >= b:
+            return math.inf
+        spread = es2 - es * es + max(0.0, out_m2 - out * out) * t * t
+        wait = slot_wait(b, rate * hold, hold, max(0.0, spread) / (hold * hold))
+        return max(mg1_wait(rho, es, es2), wait)
 
     def restore_mean(self, p: int) -> float:
         """Mean seconds a request to a ``p``-device prefill instance waits for its cached KV
@@ -954,55 +1102,10 @@ class Sizer:
 
         With ``saturate``, the latency targets are dropped: the rate is the most the instance
         keeps up with at all (prefill server, decode time and slots each below saturation)."""
-        ks = sorted({b, *(1 << i for i in range(b.bit_length()) if 1 << i < b)})
         out, out_m2 = self.len.output_mean, self.len.output_m2
-        memo: dict[int, tuple[float, ...]] = {}
-
-        def grid(k: int) -> tuple[float, ...]:
-            # With ``k`` decoding: mean and mean square of the prefill service time, prefill's
-            # own work per request, the pure decode step (seconds per output token), tokens per
-            # step, and a prompt's mean prefill time alone.
-            if k not in memo:
-                rs = runs(k)
-                t_dec, tps = step(k)
-                room = max(1, self.budget - k)
-                fixed = t_dec * tps  # the step's cost with no prefill: weights and the decodes
-                # Under load the scheduler packs prompts into each step's token budget, so a
-                # prompt is charged its own prefill work plus its tokens' share of the step's
-                # fixed cost, not a whole step per chunk.
-                work = [t - n * fixed for t, n, _ in rs]  # prefill's own share of its steps
-                s_c = [w + x / room * fixed for w, (_, _, x) in zip(work, rs, strict=True)]
-                memo[k] = (sum(s_c) / len(s_c), sum(x * x for x in s_c) / len(s_c),
-                           max(0.0, sum(work) / len(work)), t_dec, tps,
-                           sum(t for t, _, _ in rs) / len(rs))  # fmt: skip
-            return memo[k]
-
-        def at(n: float) -> tuple[float, ...]:
-            if n <= ks[0]:
-                return grid(ks[0])
-            i = bisect.bisect_left(ks, n)
-            lo, hi = ks[i - 1], ks[i]
-            f = (n - lo) / (hi - lo)
-            g0, g1 = grid(lo), grid(hi)
-            return tuple(x + (y - x) * f for x, y in zip(g0, g1, strict=True))
-
-        def tpot(lam: float, n: float) -> float:
-            # Each step gives every decode a token; prefill work takes ``lam · E[work]`` of the
-            # time, so decodes see the pure decode step stretched by the rest.
-            _, _, work, t_dec, _, _ = at(n)
-            busy = lam * work
-            return math.inf if busy >= 1 else t_dec / (1 - busy)
-
-        def decoding(lam: float) -> float | None:
-            """The least ``n`` in ``[0, b]`` with ``n = lam · E[output] · TPOT(n)``; None if
-            the decodes alone would need more than ``b`` slots."""
-            if lam * out * tpot(lam, b) > b:
-                return None
-            lo, hi = 0.0, float(b)
-            for _ in range(40):
-                mid = (lo + hi) / 2
-                lo, hi = (mid, hi) if lam * out * tpot(lam, mid) > mid else (lo, mid)
-            return hi
+        model = _ColocModel(b, self.budget, out, runs, step)
+        ks, grid, at = model.ks, model.grid, model.at
+        decoding, tpot = model.decoding, model.tpot
 
         def judge(lam: float) -> tuple[bool, float, float, float, float, float]:
             n = decoding(lam)
@@ -1782,7 +1885,7 @@ def _hetero_verdict(separate: float, paired: float) -> str:
     return "no layout meets the targets"
 
 
-def paired_instances(hs: HeteroSizer, lay: Layout, *,
+def paired_instances(hs: HeteroSizer, lay: Layout, rate: float | None = None, *,
                      queued: bool = True) -> tuple[list[Any], Callable[[int], float]]:  # fmt: skip
     """Simulator instances for a paired layout, each on its own machine's cost model, and its
     KV hand-off time per prompt (layer-wise overlap uses each prompt's own prefill time, on a
@@ -1815,7 +1918,8 @@ def paired_instances(hs: HeteroSizer, lay: Layout, *,
     link = None
     if queued and math.isfinite(lane):
         link = simulate.Link(lane, lambda x: s.wire(x, pre.devices, dec.devices, prefill_s(x)))
-    per = lay.requests_per_s / lay.instances["prefill"]
+    rate = lay.requests_per_s if rate is None else rate
+    per = rate / lay.instances["prefill"]
     fn = s.prefix_fn(("prefill", pre.devices, 0), per)
     rs = s.restore_fn(("prefill", pre.devices, 0), per)
     insts = [simulate.Instance("prefill", json.dumps(p_plan[1]), 1, s.chunk, step_time=p_step,
@@ -1836,7 +1940,7 @@ def simulate_paired(
     s = hs.prefill
 
     def run(rate: float) -> simulate.SimResult:
-        insts, xfer = paired_instances(hs, lay)
+        insts, xfer = paired_instances(hs, lay, rate)
         reqs = simulate.arrivals(str(s.workload), rate, requests, seed=seed,
                                  max_model_len=s.max_model_len, images=s.images)  # fmt: skip
         return simulate.simulate(insts[0].step_time or s.cm.step_time, insts, reqs,
