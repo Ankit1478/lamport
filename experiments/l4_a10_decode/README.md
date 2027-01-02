@@ -84,10 +84,11 @@ limit of 16 does not explain its error.
   the run only its progress, temperature and power log was read.
 - The [raw-result hashes](https://github.com/inferphysics/lamport/issues/33#issuecomment-8304215374)
   were posted before the fit.
-- **Follow-up practice, no exam.** After this result, one more practice run on the same machine tried
-  taking the read bandwidth from decode steps instead of the probe. No second held-out run has been
-  made, nothing from it enters this entry, and the 0.44% stays the submitted score, as the protocol
-  says.
+- **A second, separate study followed.** After this result we ran one with new held-out points, a wider
+  range of prompts and the read bandwidth taken from decode steps. Its
+  [plan](https://github.com/inferphysics/lamport/issues/33#issuecomment-8305676753) was posted before
+  it ran, and it has its own pull request. Nothing from it enters this entry, and the 0.44% stays the
+  submitted score, as the protocol says.
 - The card was 62 to 78 C when it was read, between processes. Clocks and power under load were not
   recorded.
 - The machine files `l4-1` and `a10-1` come with this study. `l4-1` was fixed before the run.
